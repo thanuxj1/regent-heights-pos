@@ -1036,6 +1036,16 @@ function ConfirmationModal({ data, onClose }) {
   // "McDonald" and "O'Neil" are left as typed.
   const properCase = (s) => String(s || "").replace(/\b[a-z][a-z'’-]*\b/g, (w) => w[0].toUpperCase() + w.slice(1));
   const guestName = properCase(b.guest_name);
+  // Pax per room line: the guests seated in that room, not the whole party
+  // repeated on every row. Older lines saved without a count fall back to the
+  // booking's party, but only when it is the booking's only room.
+  const roomPax = (r) => {
+    const single = (b.rooms || []).length <= 1;
+    const a = r.adults != null ? Number(r.adults) : (single ? Number(b.adults) : null);
+    const c = r.children != null ? Number(r.children) : (single ? Number(b.children) : 0);
+    if (a == null) return "—";
+    return `${a} Adult${a === 1 ? "" : "s"}${c ? `, ${c} Child${c === 1 ? "" : "ren"}` : ""}`;
+  };
   // A full timestamp, unlike a plain DATE column, needs no manual timezone
   // correction — the browser's own toLocaleString already converts it to
   // local time correctly.
@@ -1087,7 +1097,7 @@ function ConfirmationModal({ data, onClose }) {
     ],
     rooms: (b.rooms || []).map((r) => [
       `${properCase(r.type_name)}${r.room_number ? ` (Room ${r.room_number})` : ""}`,
-      `${b.adults} Adult${b.adults === 1 ? "" : "s"}${b.children ? `, ${b.children} Child` : ""}`,
+      roomPax(r),
       "1",
       b.plan_name || "Room Only",
       b.promotion || "None",
@@ -1256,7 +1266,7 @@ function ConfirmationModal({ data, onClose }) {
                     {properCase(r.type_name)}{r.room_number ? ` (Room ${r.room_number})` : ""}
                   </td>
                   <td style={{ padding: "6px 8px", border: "1px solid #E2E8F0" }}>
-                    {b.adults} Adult{b.adults === 1 ? "" : "s"}{b.children ? `, ${b.children} Child` : ""}
+                    {roomPax(r)}
                   </td>
                   <td style={{ padding: "6px 8px", border: "1px solid #E2E8F0" }}>1</td>
                   <td style={{ padding: "6px 8px", border: "1px solid #E2E8F0" }}>{b.plan_name || "Room Only"}</td>
