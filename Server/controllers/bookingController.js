@@ -95,6 +95,46 @@ function mealChargeFor(plan, adults, children, nights) {
   ) / 100;
 }
 
+/**
+ * Each room's meal plan, and what it charges for that room's own guests.
+ *
+ * A room line may name its own plan (`meal_plan_id` on the line: a plan id, or
+ * "" / null for room only). A line that doesn't mention it takes `fallbackPlanId`
+ * (the booking's plan as sent, or as it was). A plan already on this booking may
+ * stay even if the property has since retired it; any other must be active.
+ *
+ * Returns { rooms (with meal_plan_id, meal_charges), total, mainPlanId } or
+ * { error } — the plan the caller named isn't one this property offers.
+ */
+async function planRooms(db, { rooms, sent = [], fallbackPlanId = null, b_id, nights, keepable = [] }) {
+  const cache = new Map();
+  const keep = new Set(keepable.filter(Boolean).map(Number));
+  const load = async (pid) => {
+    if (!cache.has(pid)) cache.set(pid, await loadMealPlan(db, pid, b_id, { activeOnly: !keep.has(pid) }));
+    return cache.get(pid);
+  };
+  const out = [];
+  let total = 0;
+  for (let i = 0; i < rooms.length; i++) {
+    const line = sent[i];
+    const own = line && typeof line === "object" && Object.prototype.hasOwnProperty.call(line, "meal_plan_id");
+    const raw = own ? line.meal_plan_id : fallbackPlanId;
+    const pid = raw == null || raw === "" ? null : Number(raw);
+    let plan = null;
+    if (pid) {
+      plan = await load(pid);
+      if (!plan) return { error: "That meal plan isn't available for this property" };
+    }
+    const charge = plan ? mealChargeFor(plan, rooms[i].adults, rooms[i].children, nights) : 0;
+    total += charge;
+    out.push({ ...rooms[i], meal_plan_id: plan ? plan.plan_id : null, meal_charges: charge });
+  }
+  // The booking's own plan: the first room's that has one. Lists, the calendar and
+  // the plan filter show this; the rooms carry the detail.
+  const mainPlanId = out.find(r => r.meal_plan_id)?.meal_plan_id ?? null;
+  return { rooms: out, total: Math.round(total * 100) / 100, mainPlanId };
+}
+
 /** House rules for a property, falling back to the defaults if none were saved. */
 async function loadPolicy(db, b_id) {
   const { rows } = await db.query('SELECT * FROM "HOTEL_POLICY" WHERE b_id = $1', [Number(b_id)]);
@@ -138,11 +178,14 @@ async function attachRooms(bookings) {
   if (!bookings.length) return bookings;
   const ids = bookings.map(b => b.booking_id);
   const { rows } = await pool.query(
-    `SELECT br.*, rt.type_name, rt.type_code, r.room_number
+    `SELECT br.*, rt.type_name, rt.type_code, r.room_number,
+            mp.plan_name AS meal_plan_name, mp.plan_code AS meal_plan_code
      FROM "BOOKING_ROOM" br
      JOIN "ROOM_TYPE" rt ON rt.room_type_id = br.room_type_id
      LEFT JOIN "ROOM" r  ON r.room_id = br.room_id
-     WHERE br.booking_id = ANY($1::int[])`,
+     LEFT JOIN "MEAL_PLAN" mp ON mp.plan_id = br.meal_plan_id
+     WHERE br.booking_id = ANY($1::int[])
+     ORDER BY br.booking_room_id`,
     [ids]
   );
   const byBooking = {};
@@ -593,19 +636,19 @@ export async function createBooking(req, res, next) {
     pricedRooms = seatGuestsAsSplit(pricedRooms, rooms, adultCount, childCount);
     assertOccupancy(adultCount, childCount, capacity, pricedRooms.length);
 
-    // An optional meal plan, chosen while taking the booking. It can still be
-    // added or changed at check-in; whatever is on the booking by then is billed.
-    let mealPlanId = null;
-    let mealAmt = 0;
-    if (meal_plan_id != null && meal_plan_id !== "") {
-      const plan = await loadMealPlan(client, meal_plan_id, b_id);
-      if (!plan) {
-        await client.query("ROLLBACK");
-        res.status(400); return next(new Error("That meal plan isn't available for this property"));
-      }
-      mealPlanId = plan.plan_id;
-      mealAmt = mealChargeFor(plan, adultCount, childCount, nights);
+    // An optional meal plan, chosen while taking the booking — one for the
+    // whole booking, or one per room. It can still be added or changed at
+    // check-in; whatever is on the booking by then is billed.
+    const planned = await planRooms(client, {
+      rooms: pricedRooms, sent: rooms, fallbackPlanId: meal_plan_id, b_id, nights,
+    });
+    if (planned.error) {
+      await client.query("ROLLBACK");
+      res.status(400); return next(new Error(planned.error));
     }
+    pricedRooms = planned.rooms;
+    const mealPlanId = planned.mainPlanId;
+    const mealAmt = planned.total;
 
     const totals = priceBooking({
       rooms: pricedRooms, nights,
@@ -638,9 +681,9 @@ export async function createBooking(req, res, next) {
 
     for (const r of pricedRooms) {
       await client.query(
-        `INSERT INTO "BOOKING_ROOM" (booking_id, room_id, room_type_id, rate_per_night, adults, children)
-         VALUES ($1,$2,$3,$4,$5,$6)`,
-        [booking.booking_id, r.room_id, r.room_type_id, r.rate_per_night, r.adults, r.children]
+        `INSERT INTO "BOOKING_ROOM" (booking_id, room_id, room_type_id, rate_per_night, adults, children, meal_plan_id, meal_charges)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [booking.booking_id, r.room_id, r.room_type_id, r.rate_per_night, r.adults, r.children, r.meal_plan_id, r.meal_charges]
       );
     }
 
@@ -757,6 +800,22 @@ export async function updateBooking(req, res, next) {
       }
     }
 
+    // Meal plans, room by room. A room line may name its own; one that doesn't
+    // takes the booking's plan as sent, else as it was. Plans already on this
+    // booking may stay even once retired. A checked-in booking is left exactly
+    // as billed (planned stays null).
+    const existingPlanIds = (await client.query(
+      'SELECT meal_plan_id FROM "BOOKING_ROOM" WHERE booking_id = $1', [id])).rows.map(r => r.meal_plan_id);
+    const fallbackPlanId = given("meal_plan_id") ? req.body.meal_plan_id : b.meal_plan_id;
+    let planned = null;
+    const planFor = async (rooms, sent) => {
+      if (b.status === "checked_in") return {};
+      planned = await planRooms(client, {
+        rooms, sent, fallbackPlanId, b_id: b.b_id, nights, keepable: [b.meal_plan_id, ...existingPlanIds],
+      });
+      return planned;
+    };
+
     // Replace room lines when the caller sent a new set
     let pricedRooms;
     let capacity = 0;
@@ -824,12 +883,19 @@ export async function updateBooking(req, res, next) {
         }
       }
 
+      const p = await planFor(pricedRooms, req.body.rooms);
+      if (p.error) {
+        await client.query("ROLLBACK");
+        res.status(400); return next(new Error(p.error));
+      }
+      if (planned) pricedRooms = planned.rooms;
+
       await client.query('DELETE FROM "BOOKING_ROOM" WHERE booking_id = $1', [id]);
       for (const r of pricedRooms) {
         await client.query(
-          `INSERT INTO "BOOKING_ROOM" (booking_id, room_id, room_type_id, rate_per_night, adults, children)
-           VALUES ($1,$2,$3,$4,$5,$6)`,
-          [id, r.room_id, r.room_type_id, r.rate_per_night, r.adults, r.children]
+          `INSERT INTO "BOOKING_ROOM" (booking_id, room_id, room_type_id, rate_per_night, adults, children, meal_plan_id, meal_charges)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [id, r.room_id, r.room_type_id, r.rate_per_night, r.adults, r.children, r.meal_plan_id ?? null, r.meal_charges ?? 0]
         );
       }
     } else {
@@ -865,33 +931,31 @@ export async function updateBooking(req, res, next) {
         extra_adult_rate: num(r.extra_adult_rate),
         extra_child_rate: num(r.extra_child_rate),
       })), existing.rows, adults, children);
+      // A plan sent for the booking goes on every room; otherwise each room keeps
+      // its own, repriced for its guests and nights.
+      const p = await planFor(pricedRooms, given("meal_plan_id") ? [] : existing.rows);
+      if (p.error) {
+        await client.query("ROLLBACK");
+        res.status(400); return next(new Error(p.error));
+      }
+      if (planned) pricedRooms = planned.rooms;
       for (const r of pricedRooms) {
         await client.query(
-          'UPDATE "BOOKING_ROOM" SET adults = $1, children = $2 WHERE booking_room_id = $3',
-          [r.adults, r.children, r.booking_room_id]
+          planned
+            ? 'UPDATE "BOOKING_ROOM" SET adults = $1, children = $2, meal_plan_id = $4, meal_charges = $5 WHERE booking_room_id = $3'
+            : 'UPDATE "BOOKING_ROOM" SET adults = $1, children = $2 WHERE booking_room_id = $3',
+          planned
+            ? [r.adults, r.children, r.booking_room_id, r.meal_plan_id, r.meal_charges]
+            : [r.adults, r.children, r.booking_room_id]
         );
       }
     }
     assertOccupancy(adults, children, capacity, pricedRooms.length);
 
-    // The plan stays as it was unless the caller sent one (or an empty value to
-    // clear it), and is repriced because the party or the nights may have moved.
-    // A checked-in booking is left exactly as billed.
-    let mealPlanId = b.meal_plan_id ? Number(b.meal_plan_id) : null;
-    let mealAmt = num(b.meal_charges);
-    if (b.status !== "checked_in") {
-      if (given("meal_plan_id")) mealPlanId = req.body.meal_plan_id ? Number(req.body.meal_plan_id) : null;
-      if (mealPlanId) {
-        const plan = await loadMealPlan(client, mealPlanId, b.b_id, { activeOnly: mealPlanId !== Number(b.meal_plan_id || 0) });
-        if (!plan) {
-          await client.query("ROLLBACK");
-          res.status(400); return next(new Error("That meal plan isn't available for this property"));
-        }
-        mealAmt = mealChargeFor(plan, adults, children, nights);
-      } else {
-        mealAmt = 0;
-      }
-    }
+    // The plans were settled room by room above, repriced because the party or
+    // the nights may have moved. A checked-in booking is left exactly as billed.
+    const mealPlanId = planned ? planned.mainPlanId : (b.meal_plan_id ? Number(b.meal_plan_id) : null);
+    const mealAmt = planned ? planned.total : num(b.meal_charges);
 
     // A checked-in bill already carries its discount line, so it stays as billed.
     const totals = priceBooking({ rooms: pricedRooms, nights, adults, children, taxPct, extras,
@@ -1160,7 +1224,8 @@ export async function checkIn(req, res, next) {
        FROM "BOOKING_ROOM" br
        LEFT JOIN "ROOM" r ON r.room_id = br.room_id
        JOIN "ROOM_TYPE" rt ON rt.room_type_id = br.room_type_id
-       WHERE br.booking_id = $1`,
+       WHERE br.booking_id = $1
+       ORDER BY br.booking_room_id`,
       [id]
     );
     if (brs.rows.some(r => !r.room_id)) {
@@ -1171,19 +1236,49 @@ export async function checkIn(req, res, next) {
     // A meal plan is optional. One chosen at the desk now wins (the guest may not
     // have decided, or the desk may be upselling it); otherwise the plan taken
     // with the booking is billed at what was quoted then.
-    let mealPlan = null;
+    // A plan chosen here goes on every room. Otherwise each room's own plan is
+    // billed at what was quoted for it, one bill line per plan.
+    const mealLines = [];   // [{ plan, amount, rooms: [room_number] }]
     let mealSupplement = 0;
     const requestedMealPlanId = req.body?.meal_plan_id ? Number(req.body.meal_plan_id) : null;
     if (requestedMealPlanId) {
-      mealPlan = await loadMealPlan(client, requestedMealPlanId, b.b_id);
-      if (!mealPlan) {
+      const p = await planRooms(client, {
+        rooms: brs.rows.map(r => ({ ...r, adults: num(r.adults), children: num(r.children) })),
+        sent: [], fallbackPlanId: requestedMealPlanId, b_id: b.b_id, nights: b.nights,
+      });
+      if (p.error) {
         await client.query("ROLLBACK");
-        res.status(400); return next(new Error("That meal plan isn't available for this property"));
+        res.status(400); return next(new Error(p.error));
       }
-      mealSupplement = mealChargeFor(mealPlan, b.adults, b.children, b.nights);
-    } else if (b.meal_plan_id) {
-      mealPlan = await loadMealPlan(client, b.meal_plan_id, b.b_id, { activeOnly: false });
-      mealSupplement = num(b.meal_charges);
+      for (const r of p.rooms) {
+        await client.query(
+          'UPDATE "BOOKING_ROOM" SET meal_plan_id = $1, meal_charges = $2 WHERE booking_room_id = $3',
+          [r.meal_plan_id, r.meal_charges, r.booking_room_id]);
+      }
+      mealSupplement = p.total;
+      mealLines.push({ plan: await loadMealPlan(client, requestedMealPlanId, b.b_id), amount: p.total,
+                       rooms: brs.rows.map(r => r.room_number) });
+    } else {
+      const byPlan = new Map();
+      for (const r of brs.rows) {
+        if (!r.meal_plan_id) continue;
+        const g = byPlan.get(r.meal_plan_id) || { amount: 0, rooms: [] };
+        g.amount += num(r.meal_charges); g.rooms.push(r.room_number);
+        byPlan.set(r.meal_plan_id, g);
+      }
+      // A booking whose rooms carry no plan of their own (made before plans
+      // went room by room) still bills the one on the booking.
+      if (!byPlan.size && b.meal_plan_id && num(b.meal_charges) > 0) {
+        byPlan.set(b.meal_plan_id, { amount: num(b.meal_charges), rooms: brs.rows.map(r => r.room_number) });
+      }
+      for (const [pid, g] of byPlan) {
+        const plan = await loadMealPlan(client, pid, b.b_id, { activeOnly: false });
+        if (!plan) continue;
+        const amount = Math.round(g.amount * 100) / 100;
+        mealLines.push({ plan, amount, rooms: g.rooms });
+        mealSupplement += amount;
+      }
+      mealSupplement = Math.round(mealSupplement * 100) / 100;
     }
 
     // Guard against a room being double-occupied right now
@@ -1241,12 +1336,15 @@ export async function checkIn(req, res, next) {
       await post("discount", `Discount${b.discount_pct != null ? ` (${num(b.discount_pct)}%)` : ""}`,
                  1, -num(b.discount), -num(b.discount));
     }
-    if (mealPlan && mealSupplement > 0) {
+    for (const line of mealLines) {
+      if (!(line.amount > 0)) continue;
       // "meal" — FOLIO_ITEM.source is CHECK-constrained to a fixed list
       // that doesn't include "meal_plan"; "meal" is also what
       // BookingDetail.jsx's SOURCE_LABEL already renders as "Meal Plan".
-      await post("meal", `${mealPlan.plan_name} (${mealPlan.plan_code}) × ${b.nights} night(s)`,
-                 1, mealSupplement, mealSupplement);
+      // With more than one plan, each line says which rooms it is for.
+      const which = mealLines.length > 1 ? ` — Room ${line.rooms.join(", ")}` : "";
+      await post("meal", `${line.plan.plan_name} (${line.plan.plan_code}) × ${b.nights} night(s)${which}`,
+                 1, line.amount, line.amount);
     }
 
     await client.query(
@@ -1843,8 +1941,13 @@ export async function getConfirmation(req, res, next) {
     const dmy = (d) => (d ? new Date(d).toLocaleDateString("en-GB") : "—");
     const balance = num(b.grand_total) - num(b.paid_total);
 
-    const roomLines = (b.rooms || [])
-      .map(r => `• ${r.type_name}${r.room_number ? ` (Room ${r.room_number})` : ""} — ${money(r.rate_per_night)}/night`)
+    // Each room with its own guests, and its own plan when the rooms differ.
+    const rooms = b.rooms || [];
+    const mixedPlans = new Set(rooms.map(r => r.meal_plan_id ?? 0)).size > 1;
+    const roomPax = (r) => `${r.adults} adult(s)${num(r.children) ? `, ${r.children} child(ren)` : ""}`;
+    const roomLines = rooms
+      .map(r => `• ${r.type_name}${r.room_number ? ` (Room ${r.room_number})` : ""} — ${money(r.rate_per_night)}/night`
+        + `${rooms.length > 1 ? ` · ${roomPax(r)}` : ""}${mixedPlans ? ` · ${r.meal_plan_name || "Room only"}` : ""}`)
       .join("\n");
 
     const text = [
@@ -1859,7 +1962,7 @@ export async function getConfirmation(req, res, next) {
       `*Check-Out:* ${dmy(b.check_out_date)}${outTime ? ` (by ${outTime})` : ""}`,
       `*Nights:* ${b.nights}`,
       `*Guests:* ${b.adults} adult(s)${b.children ? `, ${b.children} child(ren)` : ""}`,
-      b.plan_name ? `*Meal Plan:* ${b.plan_name}` : null,
+      mixedPlans ? `*Meal Plan:* per room (below)` : (b.plan_name ? `*Meal Plan:* ${b.plan_name}` : null),
       b.special_requests ? `*Special Request:* ${b.special_requests}` : null,
       ``,
       `*ROOMS*`,

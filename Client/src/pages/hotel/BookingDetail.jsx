@@ -26,6 +26,12 @@ const SOURCE_LABEL = {
   payment: "Payment", late_checkout: "Late Check-Out", transport: "Transport", misc: "Other",
 };
 
+/** Do this booking's rooms have different meal plans (one room BB, another HB)? */
+const hasMixedPlans = (bk) => {
+  const rooms = bk?.rooms || [];
+  return rooms.length > 1 && new Set(rooms.map(r => r.meal_plan_id ?? 0)).size > 1;
+};
+
 export default function BookingDetail() {
   const { id } = useParams();
   const { user } = useAuth();
@@ -217,7 +223,9 @@ export default function BookingDetail() {
     try {
       const b = await getBookingById(id);
       setBooking(b);
-      setSelectedMealPlanId((prev) => prev || (b.meal_plan_id ? String(b.meal_plan_id) : ""));
+      // Rooms on different plans keep them; the one-plan picker below is for a
+      // booking whose rooms all share a plan (or have none).
+      setSelectedMealPlanId((prev) => hasMixedPlans(b) ? "" : (prev || (b.meal_plan_id ? String(b.meal_plan_id) : "")));
       if (["checked_in", "checked_out"].includes(b.status)) {
         try { setFolio(await getBookingFolio(id)); } catch { setFolio(null); }
       } else {
@@ -376,7 +384,7 @@ export default function BookingDetail() {
                     <strong>{dmy(booking.check_in_date)}</strong> → <strong>{dmy(booking.check_out_date)}</strong>
                     <span style={{ color: "#94A3B8" }}> · {booking.nights} night(s) · {booking.adults} adult(s)
                       {booking.children ? `, ${booking.children} child(ren)` : ""}
-                      {booking.plan_name ? ` · ${booking.plan_name}` : ""}</span>
+                      {hasMixedPlans(booking) ? " · meal plan per room" : (booking.plan_name ? ` · ${booking.plan_name}` : "")}</span>
                   </div>
                   {booking.special_requests && (
                     <div style={{ fontSize: 12, color: "#B45309", marginTop: 6, fontStyle: "italic" }}>
@@ -560,8 +568,19 @@ export default function BookingDetail() {
               </div>
 
               <label style={{ ...label, marginBottom: 4 }}>Meal Plan (optional)</label>
+              {hasMixedPlans(booking) && (
+                <div style={{ fontSize: 12, color: "#475569", background: "#F8FAFC", borderRadius: 8, padding: "8px 12px", marginBottom: 8 }}>
+                  Each room has its own plan, billed as quoted:
+                  {(booking.rooms || []).map((r, i) => (
+                    <div key={r.booking_room_id ?? i} style={{ marginTop: 2 }}>
+                      • {r.type_name}{r.room_number ? ` (Room ${r.room_number})` : ` #${i + 1}`}: <strong>{r.meal_plan_id ? (r.meal_plan_name || "Meal plan") : "Room Only"}</strong>
+                    </div>
+                  ))}
+                  <div style={{ marginTop: 4, color: "#94A3B8" }}>Choosing a plan below puts that one on every room instead.</div>
+                </div>
+              )}
               <select value={selectedMealPlanId} onChange={(e) => setSelectedMealPlanId(e.target.value)} style={input}>
-                <option value="">None — Room Only</option>
+                <option value="">{hasMixedPlans(booking) ? "Keep each room's own plan" : "None — Room Only"}</option>
                 {mealPlans.map((p) => (
                   <option key={p.plan_id} value={p.plan_id}>
                     {p.plan_name} ({p.plan_code}){(Number(p.supplement_per_adult) > 0 || Number(p.supplement_per_child) > 0)
@@ -1046,6 +1065,12 @@ function ConfirmationModal({ data, onClose }) {
     if (a == null) return "—";
     return `${a} Adult${a === 1 ? "" : "s"}${c ? `, ${c} Child${c === 1 ? "" : "ren"}` : ""}`;
   };
+  // Package / Plan per room line: the room's own plan. A line from before plans
+  // went room by room (no meal_plan_id field at all) shows the booking's.
+  const roomPlan = (r) => {
+    if (!("meal_plan_id" in r)) return b.plan_name || "Room Only";
+    return r.meal_plan_id ? (r.meal_plan_name || b.plan_name || "Meal plan") : "Room Only";
+  };
   // A full timestamp, unlike a plain DATE column, needs no manual timezone
   // correction — the browser's own toLocaleString already converts it to
   // local time correctly.
@@ -1099,7 +1124,7 @@ function ConfirmationModal({ data, onClose }) {
       `${properCase(r.type_name)}${r.room_number ? ` (Room ${r.room_number})` : ""}`,
       roomPax(r),
       "1",
-      b.plan_name || "Room Only",
+      roomPlan(r),
       b.promotion || "None",
       money(r.rate_per_night),
     ]),
@@ -1269,7 +1294,7 @@ function ConfirmationModal({ data, onClose }) {
                     {roomPax(r)}
                   </td>
                   <td style={{ padding: "6px 8px", border: "1px solid #E2E8F0" }}>1</td>
-                  <td style={{ padding: "6px 8px", border: "1px solid #E2E8F0" }}>{b.plan_name || "Room Only"}</td>
+                  <td style={{ padding: "6px 8px", border: "1px solid #E2E8F0" }}>{roomPlan(r)}</td>
                   <td style={{ padding: "6px 8px", border: "1px solid #E2E8F0" }}>{b.promotion || "None"}</td>
                   <td style={{ padding: "6px 8px", border: "1px solid #E2E8F0", textAlign: "right" }}>
                     {money(r.rate_per_night)}

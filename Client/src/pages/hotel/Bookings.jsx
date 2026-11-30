@@ -390,6 +390,23 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
   const [remarks, setRemarks]   = useState(isEdit ? initial.remarks || "" : "");
   const [mealPlans, setMealPlans]   = useState([]);
   const [mealPlanId, setMealPlanId] = useState(isEdit && initial.meal_plan_id ? String(initial.meal_plan_id) : "");
+  // Each room's own meal plan ("" = room only), in the same order as `expanded`,
+  // or null when every room takes the plan above. An agent's group may have
+  // Bed & Breakfast in one room and Half Board in the other.
+  const [roomPlans, setRoomPlans] = useState(() => {
+    if (!isEdit) return null;
+    const rooms = initial.rooms || [];
+    if (rooms.length < 2) return null;
+    if (new Set(rooms.map(r => String(r.meal_plan_id ?? ""))).size < 2) return null;
+    // The same order the picked list was built in: specific rooms, then each type.
+    const specific = rooms.filter(r => r.room_id);
+    const byType = new Map();
+    for (const r of rooms.filter(r => !r.room_id)) {
+      if (!byType.has(r.room_type_id)) byType.set(r.room_type_id, []);
+      byType.get(r.room_type_id).push(r);
+    }
+    return [...specific, ...[...byType.values()].flat()].map(r => String(r.meal_plan_id ?? ""));
+  });
 
   const [existingGuest, setExistingGuest] = useState("");
   const [newGuestMode, setNewGuestMode]   = useState(true);
@@ -548,7 +565,9 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
   const roomsPayload = (list) => list.flatMap(p => p.room_id
     ? [{ room_id: p.room_id, room_type_id: p.room_type_id, rate_per_night: p.rate_per_night }]
     : Array.from({ length: p.qty }, () => ({ room_type_id: p.room_type_id, rate_per_night: p.rate_per_night })))
-    .map((line, i) => seated[i] ? { ...line, adults: seated[i].seatAdults, children: seated[i].seatChildren } : line);
+    .map((line, i) => seated[i] ? { ...line, adults: seated[i].seatAdults, children: seated[i].seatChildren } : line)
+    // A room with its own plan says so; otherwise it takes the booking's plan.
+    .map((line, i) => roomPlansOn ? { ...line, meal_plan_id: roomPlans[i] ? Number(roomPlans[i]) : "" } : line);
 
   // A picked entry is either one specific room (qty implicitly 1) or a
   // type-only reservation for `qty` rooms of that type, room TBD at
@@ -564,7 +583,7 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
   const slotKey = expanded.map(p => p.room_id ? `r${p.room_id}` : `t${p.room_type_id}`).join(",");
   const lastSlotKey = useRef(slotKey);
   useEffect(() => {
-    if (lastSlotKey.current !== slotKey) { lastSlotKey.current = slotKey; setSplit(null); }
+    if (lastSlotKey.current !== slotKey) { lastSlotKey.current = slotKey; setSplit(null); setRoomPlans(null); }
   }, [slotKey]);
   const splitOn = !!split && split.length === expanded.length;
 
@@ -628,19 +647,48 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
 
   // A plan the property has since retired stays on the form under its saved name
   // when a booking that already has it is edited, rather than silently dropping off.
+  // The same goes for a retired plan one of the rooms still has.
   const planOptions = useMemo(() => {
-    if (isEdit && initial.meal_plan_id && !mealPlans.some(p => String(p.plan_id) === String(initial.meal_plan_id))) {
-      return [{ plan_id: initial.meal_plan_id, plan_name: initial.plan_name || "Current plan",
-               plan_code: initial.plan_code || "", supplement_per_adult: null, supplement_per_child: null }, ...mealPlans];
+    const out = [...mealPlans];
+    const keep = isEdit
+      ? [{ id: initial.meal_plan_id, name: initial.plan_name, code: initial.plan_code },
+         ...(initial.rooms || []).map(r => ({ id: r.meal_plan_id, name: r.meal_plan_name, code: r.meal_plan_code }))]
+      : [];
+    for (const k of keep) {
+      if (k.id && !out.some(p => String(p.plan_id) === String(k.id))) {
+        out.unshift({ plan_id: k.id, plan_name: k.name || "Current plan", plan_code: k.code || "",
+                      supplement_per_adult: null, supplement_per_child: null });
+      }
     }
-    return mealPlans;
+    return out;
   }, [mealPlans, isEdit, initial]);
   const selectedPlan = planOptions.find(p => String(p.plan_id) === String(mealPlanId)) || null;
+  const roomPlansOn = !!roomPlans && roomPlans.length === expanded.length;
   // Per adult and per child, per night — the same sum the server makes.
-  const mealAmt = !selectedPlan ? 0
-    : selectedPlan.supplement_per_adult == null ? Number(initial?.meal_charges) || 0
-    : +((Number(selectedPlan.supplement_per_adult) * numOr(adults, 0)
-        + Number(selectedPlan.supplement_per_child) * numOr(children, 0)) * nights).toFixed(2);
+  const mealAmt = useMemo(() => {
+    if (!roomPlansOn) {
+      return !selectedPlan ? 0
+        : selectedPlan.supplement_per_adult == null ? Number(initial?.meal_charges) || 0
+        : +((Number(selectedPlan.supplement_per_adult) * numOr(adults, 0)
+            + Number(selectedPlan.supplement_per_child) * numOr(children, 0)) * nights).toFixed(2);
+    }
+    // Room by room: each room's plan for that room's own guests. A retired plan
+    // has no price on the form; the server keeps what it was quoted at.
+    let sum = 0;
+    seated.forEach((s, i) => {
+      const p = planOptions.find(x => String(x.plan_id) === String(roomPlans[i]));
+      if (!p || p.supplement_per_adult == null) return;
+      sum += (Number(p.supplement_per_adult) * s.seatAdults + Number(p.supplement_per_child) * s.seatChildren) * nights;
+    });
+    return +sum.toFixed(2);
+  }, [roomPlansOn, roomPlans, selectedPlan, planOptions, seated, adults, children, nights, initial]);
+  const setRoomPlan = (i, value) => {
+    const base = roomPlansOn ? [...roomPlans] : expanded.map(() => String(mealPlanId || ""));
+    base[i] = value;
+    // Every room on the same plan again is just "the plan above".
+    if (new Set(base).size === 1) { setMealPlanId(base[0]); setRoomPlans(null); return; }
+    setRoomPlans(base);
+  };
 
   const totals = useMemo(() => {
     const room = expanded.reduce((s, r) => s + Number(r.rate_per_night || 0) * nights, 0);
@@ -844,8 +892,10 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
 
             <div style={{ marginTop: 12 }}>
               <label style={label}>Meal Plan (optional)
-                <select value={mealPlanId} onChange={e => setMealPlanId(e.target.value)} disabled={inHouse}
+                <select value={roomPlansOn ? "__rooms" : mealPlanId} disabled={inHouse}
+                  onChange={e => { if (e.target.value === "__rooms") return; setRoomPlans(null); setMealPlanId(e.target.value); }}
                   style={{ ...input, marginTop: 4 }}>
+                  {roomPlansOn && <option value="__rooms">Different for each room (see Guests per room)</option>}
                   <option value="">None — Room Only</option>
                   {planOptions.map(p => (
                     <option key={p.plan_id} value={p.plan_id}>
@@ -857,7 +907,13 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
                   ))}
                 </select>
               </label>
-              {selectedPlan && (
+              {roomPlansOn && (
+                <div style={{ fontSize: 12, color: "#64748B", marginTop: 6 }}>
+                  {money(mealAmt)} for the rooms' plans × {nights} night{nights === 1 ? "" : "s"}.
+                  Choosing a plan here puts it on every room. It can still be changed at check-in.
+                </div>
+              )}
+              {!roomPlansOn && selectedPlan && (
                 <div style={{ fontSize: 12, color: "#64748B", marginTop: 6 }}>
                   {money(mealAmt)} for {numOr(adults, 0)} adult{numOr(adults, 0) === 1 ? "" : "s"}
                   {numOr(children, 0) ? ` and ${numOr(children, 0)} child${numOr(children, 0) === 1 ? "" : "ren"}` : ""}
@@ -1139,7 +1195,8 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
                       const overA = s.max_adults != null && s.seatAdults > s.max_adults;
                       const overC = s.max_children != null && s.seatChildren > s.max_children;
                       return (
-                        <div key={i} style={{ display: "grid", gridTemplateColumns: "1fr 90px 90px", gap: 10, alignItems: "center",
+                        <div key={i} style={{ display: "grid", gridTemplateColumns: planOptions.length ? "1fr 80px 80px 190px" : "1fr 90px 90px",
+                                              gap: 10, alignItems: "center",
                                               padding: "6px 14px", borderBottom: "1px solid #F1F5F9" }}>
                           <span style={{ fontSize: 13 }}>{name}</span>
                           <label style={{ ...label, fontSize: 11 }}>Adults
@@ -1154,6 +1211,21 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
                               onChange={e => setRoomGuests(i, "children", e.target.value)}
                               style={{ ...input, marginTop: 2, padding: "5px 8px", fontSize: 13, ...(overC ? overStyle : null) }} />
                           </label>
+                          {planOptions.length > 0 && (
+                            <label style={{ ...label, fontSize: 11 }}>Meal plan
+                              <select value={roomPlansOn ? roomPlans[i] : String(mealPlanId || "")} disabled={inHouse}
+                                aria-label={`Meal plan for ${name}`}
+                                onChange={e => setRoomPlan(i, e.target.value)}
+                                style={{ ...input, marginTop: 2, padding: "5px 8px", fontSize: 13 }}>
+                                <option value="">Room Only</option>
+                                {planOptions.map(p => (
+                                  <option key={p.plan_id} value={String(p.plan_id)}>
+                                    {p.plan_name}{p.plan_code ? ` (${p.plan_code})` : ""}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          )}
                         </div>
                       );
                     });

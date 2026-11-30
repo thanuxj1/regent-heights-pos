@@ -90,10 +90,13 @@ export async function getMealPlanStats(req, res, next) {
     // A plan can now be chosen when the booking is taken, so a booking holding it
     // may still be cancelled or never arrive. Revenue is what was actually billed:
     // stays that checked in. Cancelled and no-show bookings are not "using" it.
+    // Plans are taken room by room, so a booking counts once if any of its rooms
+    // has this plan, and the revenue is what those rooms were charged for it.
     const { rows } = await pool.query(
-      `SELECT COUNT(*) FILTER (WHERE status NOT IN ('cancelled','no_show'))::int AS bookings_count,
-              COALESCE(SUM(meal_charges) FILTER (WHERE status IN ('checked_in','checked_out')), 0) AS total_revenue
-       FROM "BOOKING" WHERE meal_plan_id = $1`,
+      `SELECT COUNT(DISTINCT b.booking_id) FILTER (WHERE b.status NOT IN ('cancelled','no_show'))::int AS bookings_count,
+              COALESCE(SUM(br.meal_charges) FILTER (WHERE b.status IN ('checked_in','checked_out')), 0) AS total_revenue
+       FROM "BOOKING_ROOM" br JOIN "BOOKING" b ON b.booking_id = br.booking_id
+       WHERE br.meal_plan_id = $1`,
       [id],
     );
     res.json({
