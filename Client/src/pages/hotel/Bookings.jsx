@@ -350,6 +350,24 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
   }); // [{room_type_id,type_name,room_id,room_number,rate_per_night}] or [{...,room_id:null,qty}]
   const [adults, setAdults]     = useState(isEdit ? initial.adults : 2);
   const [children, setChildren] = useState(isEdit ? initial.children : 0);
+  // How the party is split across the rooms, one { adults, children } per room
+  // in the same order as `expanded` below — or null to seat them automatically
+  // (each room filled up to its type's limit, in order). An agent's group in two
+  // apartments is the desk's call (3 + 2, not 5 + 0), so the desk can set it.
+  const [split, setSplit] = useState(() => {
+    if (!isEdit) return null;
+    const rooms = initial.rooms || [];
+    if (rooms.length < 2 || rooms.some(r => r.adults == null || r.children == null)) return null;
+    // The same order the picked list was built in: specific rooms, then each type.
+    const specific = rooms.filter(r => r.room_id);
+    const byType = new Map();
+    for (const r of rooms.filter(r => !r.room_id)) {
+      if (!byType.has(r.room_type_id)) byType.set(r.room_type_id, []);
+      byType.get(r.room_type_id).push(r);
+    }
+    return [...specific, ...[...byType.values()].flat()]
+      .map(r => ({ adults: Number(r.adults), children: Number(r.children) }));
+  });
   const [taxPct, setTaxPct]     = useState(isEdit ? Number(initial.tax_pct) : 0);
   // Set to the hotel's own rate once that is known — unless the desk has already typed one.
   const taxTouched = useRef(false);
@@ -525,9 +543,12 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
   // A specific-room entry sends one line; a type-only entry expands into
   // `qty` identical lines with no room_id, exactly like createBooking/
   // updateBooking already expect.
+  // Each line also carries the guests seated in it, so the server keeps the
+  // desk's split (it falls back to seating them itself if the lines don't add up).
   const roomsPayload = (list) => list.flatMap(p => p.room_id
     ? [{ room_id: p.room_id, room_type_id: p.room_type_id, rate_per_night: p.rate_per_night }]
-    : Array.from({ length: p.qty }, () => ({ room_type_id: p.room_type_id, rate_per_night: p.rate_per_night })));
+    : Array.from({ length: p.qty }, () => ({ room_type_id: p.room_type_id, rate_per_night: p.rate_per_night })))
+    .map((line, i) => seated[i] ? { ...line, adults: seated[i].seatAdults, children: seated[i].seatChildren } : line);
 
   // A picked entry is either one specific room (qty implicitly 1) or a
   // type-only reservation for `qty` rooms of that type, room TBD at
@@ -537,6 +558,15 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
     picked.flatMap(p => Array.from({ length: p.qty ?? 1 }, () => p))
   , [picked]);
   const pickedRoomCount = expanded.length;
+
+  // A split belongs to one set of rooms. Add, remove or swap a room and it no
+  // longer lines up, so the rooms go back to being seated automatically.
+  const slotKey = expanded.map(p => p.room_id ? `r${p.room_id}` : `t${p.room_type_id}`).join(",");
+  const lastSlotKey = useRef(slotKey);
+  useEffect(() => {
+    if (lastSlotKey.current !== slotKey) { lastSlotKey.current = slotKey; setSplit(null); }
+  }, [slotKey]);
+  const splitOn = !!split && split.length === expanded.length;
 
   // How many people the selected rooms hold, and how much of the bill can be
   // given away — the same two ceilings the server enforces, shown while typing
@@ -549,6 +579,9 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
   // The same seating the server does, so the desk sees the extra-guest charge
   // while it types rather than after Create.
   const seated = useMemo(() => {
+    if (splitOn) {
+      return expanded.map((r, i) => ({ ...r, seatAdults: split[i].adults, seatChildren: split[i].children }));
+    }
     const seats = expanded.map(r => ({ ...r, seatAdults: 0, seatChildren: 0 }));
     if (!seats.length) return seats;
     let a = numOr(adults, 0), c = numOr(children, 0);
@@ -567,7 +600,17 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
       last.seatAdults += a; last.seatChildren += c;
     }
     return seats;
-  }, [expanded, adults, children]);
+  }, [expanded, adults, children, split, splitOn]);
+
+  // Move guests between rooms. The party size follows the split, so the
+  // Adults / Children totals above always match what the rooms add up to.
+  const setRoomGuests = (i, field, value) => {
+    const base = seated.map(s => ({ adults: s.seatAdults, children: s.seatChildren }));
+    base[i] = { ...base[i], [field]: Math.max(0, Math.min(99, Math.round(Number(value) || 0))) };
+    setSplit(base);
+    setAdults(base.reduce((t, s) => t + s.adults, 0));
+    setChildren(base.reduce((t, s) => t + s.children, 0));
+  };
 
   const extraGuests = useMemo(() => {
     let amount = 0, extraAdults = 0, extraChildren = 0;
@@ -779,11 +822,11 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 2fr", gap: 12, marginTop: 12, alignItems: "end" }}>
               <label style={label}>Adults
                 <input type="number" min={1} max={99} step="1" required value={adults} disabled={inHouse}
-                  onChange={e => setAdults(e.target.value)} style={{ ...input, marginTop: 4 }} />
+                  onChange={e => { setSplit(null); setAdults(e.target.value); }} style={{ ...input, marginTop: 4 }} />
               </label>
               <label style={label}>Children
                 <input type="number" min={0} max={99} step="1" required value={children} disabled={inHouse}
-                  onChange={e => setChildren(e.target.value)} style={{ ...input, marginTop: 4 }} />
+                  onChange={e => { setSplit(null); setChildren(e.target.value); }} style={{ ...input, marginTop: 4 }} />
               </label>
               <div style={{ fontSize: 12, color: "#64748B", paddingBottom: 10 }}>
                 Booking for <strong style={{ color: "#1E293B" }}>{people} guest{people === 1 ? "" : "s"}</strong>
@@ -1067,6 +1110,56 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
                       </button>}
                 </div>
               ))}
+
+              {/* Guests per room: one booking, several rooms, and the desk says who
+                  sleeps where. It prints on the confirmation room by room. */}
+              {seated.length > 1 && (
+                <div style={{ marginTop: 14 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 6 }}>
+                    <span style={{ fontSize: 12, fontWeight: 700, color: "#475569" }}>Guests per room</span>
+                    <span style={{ fontSize: 11, color: "#94A3B8" }}>
+                      {splitOn ? "Set by hand — the totals above follow it" : "Filled in automatically — change any room to set it yourself"}
+                      {splitOn && !inHouse && (
+                        <> · <button type="button" onClick={() => setSplit(null)}
+                          style={{ background: "none", border: "none", padding: 0, color: "#2563EB", cursor: "pointer", fontSize: 11 }}>
+                          Split automatically</button></>
+                      )}
+                    </span>
+                  </div>
+                  {(() => {
+                    const seen = {};
+                    const sameType = (id) => expanded.filter(x => !x.room_id && x.room_type_id === id).length;
+                    return seated.map((s, i) => {
+                      let name;
+                      if (s.room_id) name = `Room ${s.room_number} · ${s.type_name}`;
+                      else {
+                        seen[s.room_type_id] = (seen[s.room_type_id] || 0) + 1;
+                        name = sameType(s.room_type_id) > 1 ? `${s.type_name} #${seen[s.room_type_id]}` : s.type_name;
+                      }
+                      const overA = s.max_adults != null && s.seatAdults > s.max_adults;
+                      const overC = s.max_children != null && s.seatChildren > s.max_children;
+                      return (
+                        <div key={i} style={{ display: "grid", gridTemplateColumns: "1fr 90px 90px", gap: 10, alignItems: "center",
+                                              padding: "6px 14px", borderBottom: "1px solid #F1F5F9" }}>
+                          <span style={{ fontSize: 13 }}>{name}</span>
+                          <label style={{ ...label, fontSize: 11 }}>Adults
+                            <input type="number" min={0} max={99} step="1" value={s.seatAdults} disabled={inHouse}
+                              aria-label={`Adults in ${name}`}
+                              onChange={e => setRoomGuests(i, "adults", e.target.value)}
+                              style={{ ...input, marginTop: 2, padding: "5px 8px", fontSize: 13, ...(overA ? overStyle : null) }} />
+                          </label>
+                          <label style={{ ...label, fontSize: 11 }}>Children
+                            <input type="number" min={0} max={99} step="1" value={s.seatChildren} disabled={inHouse}
+                              aria-label={`Children in ${name}`}
+                              onChange={e => setRoomGuests(i, "children", e.target.value)}
+                              style={{ ...input, marginTop: 2, padding: "5px 8px", fontSize: 13, ...(overC ? overStyle : null) }} />
+                          </label>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+              )}
             </Section>
           )}
 

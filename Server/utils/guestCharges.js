@@ -63,6 +63,23 @@ export function seatGuests(rooms, adults, children) {
 }
 
 /**
+ * Seat the party the way the desk split it, room by room: an agent's group in
+ * two apartments is 3 + 2, not "everyone in the first one". `split` lines up
+ * with `rooms` ([{ adults, children }]). It is used only when every line is a
+ * whole number and the lines add up to the party; otherwise the rooms are
+ * seated automatically, as before.
+ */
+export function seatGuestsAsSplit(rooms, split, adults, children) {
+  const whole = (v) => v !== null && v !== undefined && v !== "" && Number.isInteger(Number(v)) && Number(v) >= 0;
+  const usable = Array.isArray(split) && split.length === rooms.length && rooms.length > 0
+    && split.every((s) => s && whole(s.adults) && whole(s.children))
+    && split.reduce((t, s) => t + Number(s.adults), 0) === Math.round(num(adults))
+    && split.reduce((t, s) => t + Number(s.children), 0) === Math.round(num(children));
+  if (!usable) return seatGuests(rooms, adults, children);
+  return rooms.map((r, i) => ({ ...r, adults: Number(split[i].adults), children: Number(split[i].children) }));
+}
+
+/**
  * What the seated guests cost per night, room by room.
  * Returns { total, lines: [{ room_type_id, extra_adults, extra_children, amount }] }
  */

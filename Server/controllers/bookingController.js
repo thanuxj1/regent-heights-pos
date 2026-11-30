@@ -13,7 +13,7 @@ import {
 import { lateCheckoutFee, prettyTime, cancellationLine, termsLines, SUGGESTED_TERMS, POLICY_DEFAULTS } from "../utils/stayPolicy.js";
 import { syncBookingCommission } from "../utils/commission.js";
 import { lockRooms, roomClash, countFreeRoomsOfType } from "../utils/roomLock.js";
-import { seatGuests, guestCharges, occupancyWarnings } from "../utils/guestCharges.js";
+import { seatGuests, seatGuestsAsSplit, guestCharges, occupancyWarnings } from "../utils/guestCharges.js";
 import { takeStock, noteShortfall, returnStock } from "../utils/inventory.js";
 import { checkDeletePin, approveMoneyBack } from "../utils/approval.js";
 
@@ -587,9 +587,10 @@ export async function createBooking(req, res, next) {
       }
     }
 
-    // The party is entered once for the whole booking, so it is seated across
-    // the rooms here and written down room by room.
-    pricedRooms = seatGuests(pricedRooms, adultCount, childCount);
+    // The party is entered once for the whole booking and seated across the
+    // rooms — as the desk split it room by room, when it did — then written
+    // down room by room.
+    pricedRooms = seatGuestsAsSplit(pricedRooms, rooms, adultCount, childCount);
     assertOccupancy(adultCount, childCount, capacity, pricedRooms.length);
 
     // An optional meal plan, chosen while taking the booking. It can still be
@@ -784,7 +785,7 @@ export async function updateBooking(req, res, next) {
           extra_child_rate: num(t.extra_child_rate),
         });
       }
-      pricedRooms = seatGuests(pricedRooms, adults, children);
+      pricedRooms = seatGuestsAsSplit(pricedRooms, req.body.rooms, adults, children);
       // Editing had no overlap check at all, so a booking could be moved onto a
       // room another guest already had. Lock and check before rewriting the lines.
       const wanted = pricedRooms.map(x => x.room_id).filter(Boolean);
@@ -853,8 +854,9 @@ export async function updateBooking(req, res, next) {
       }
       // And the party may have changed size. Without seating them again the
       // extra-guest charge came out as nothing, because the room's inclusion was
-      // never loaded.
-      pricedRooms = seatGuests(existing.rows.map(r => ({
+      // never loaded. The split already on the rooms stands while it still adds
+      // up, so editing only the notes does not undo how the desk seated a group.
+      pricedRooms = seatGuestsAsSplit(existing.rows.map(r => ({
         ...r,
         rate_per_night: num(r.rate_per_night),
         included_guests: r.included_guests == null ? null : num(r.included_guests),
@@ -862,7 +864,7 @@ export async function updateBooking(req, res, next) {
         max_children: r.max_children == null ? null : num(r.max_children),
         extra_adult_rate: num(r.extra_adult_rate),
         extra_child_rate: num(r.extra_child_rate),
-      })), adults, children);
+      })), existing.rows, adults, children);
       for (const r of pricedRooms) {
         await client.query(
           'UPDATE "BOOKING_ROOM" SET adults = $1, children = $2 WHERE booking_room_id = $3',
