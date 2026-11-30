@@ -15,7 +15,8 @@
 //      thrown away — the cashier is told.
 //
 // What deliberately does NOT work offline is anything needing an answer only
-// the server has: charging a room, taking a card, or trusting stock levels.
+// the server has: charging a room, or trusting stock levels. (A card payment is
+// queued like cash — the card machine is its own device, the till only records it.)
 // Those are refused up front rather than half-completed.
 
 const QUEUE_KEY = "pos_offline_queue";

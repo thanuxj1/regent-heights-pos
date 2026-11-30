@@ -26,6 +26,18 @@ if (import.meta.env.PROD && "serviceWorker" in navigator) {
     });
   });
 }
+
+// Sales rung up while the server cannot be reached wait on this machine until
+// they are sent. By default Chrome may clear a site's storage on its own when
+// the disk runs low; asking for persistent storage stops that, so the queue is
+// only ever emptied by being sent. Chrome grants it without a prompt to a site
+// that is installed as an app or used often, which a till is.
+if (navigator.storage?.persist) {
+  navigator.storage.persisted()
+    .then((already) => already || navigator.storage.persist())
+    .then((kept) => { if (!kept) console.warn("[offline] browser did not grant persistent storage"); })
+    .catch(() => { /* older browser: the queue still works, just without the guarantee */ });
+}
 // // import React from "react";
 // // import ReactDOM from "react-dom/client";
 // // import App from "./App.jsx";
