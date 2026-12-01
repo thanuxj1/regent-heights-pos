@@ -11,6 +11,7 @@ import { downloadSalesSummaryCsv, downloadSalesSummaryPdf, salesSummaryTitle } f
 
 const PRESETS = [
   ["Today",        () => [today(), today()]],
+  ["Yesterday",    () => { const y = ymd(addDays(new Date(), -1)); return [y, y]; }],
   ["Last 7 days",  () => [ymd(addDays(new Date(), -6)), today()]],
   ["Last 30 days", () => [ymd(addDays(new Date(), -29)), today()]],
   ["This month",   () => [ymd(new Date(new Date().getFullYear(), new Date().getMonth(), 1)), today()]],
