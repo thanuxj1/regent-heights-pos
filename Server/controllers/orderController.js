@@ -33,8 +33,12 @@ const VALID_TYPES = ["dine-in", "takeaway", "delivery"];
 // "bank_transfer" is money straight into the bank, never the drawer. "credit" is
 // food given to someone the house knows who pays later: like "cod" it is not
 // money in the drawer, and it counts as revenue only once paid (see
-// creditController.js). A credit sale must say who owes it.
-const TENDERS = ["cash", "card", "mobile_pay", "voucher", "room", "split", "cod", "bank_transfer", "credit"];
+// creditController.js). A credit sale must say who owes it. "complimentary" is
+// given away free of charge: the order keeps its items at their normal prices
+// (stock goes out, the value given away is known) but nothing is collected, so
+// it is never takings, never in a drawer and never owed (migration 087). It
+// must say who it was for or why, and needs a manager's approval like a discount.
+const TENDERS = ["cash", "card", "mobile_pay", "voucher", "room", "split", "cod", "bank_transfer", "credit", "complimentary"];
 
 /** An optional name or number for the bill, trimmed to fit; null when blank. */
 const optionalText = (v, max) => String(v ?? "").trim().slice(0, max) || null;
@@ -47,6 +51,25 @@ function creditCustomer(tender, name, phone) {
     throw Object.assign(new Error("A credit sale needs the customer's name — who is going to pay it?"), { status: 400 });
   }
   return { name: n, phone: String(phone ?? "").trim().slice(0, 30) || null };
+}
+
+/**
+ * Why a complimentary sale was given, and who approved it. Null for any other
+ * tender. Refuses (400/403) a complimentary sale with no reason, or one a
+ * cashier rings up without a manager's PIN once a manager has set one.
+ * @returns {Promise<{reason:string|null, approvedBy:number|null}>}
+ */
+async function complimentary(req, tender, reason, pin, b_id) {
+  if (tender !== "complimentary") return { reason: null, approvedBy: null };
+  const r = String(reason ?? "").trim().slice(0, 200);
+  if (!r) {
+    throw Object.assign(new Error("A complimentary sale needs a reason — who is it for, or why is it free?"), { status: 400 });
+  }
+  const approval = await requireApproval(req, {
+    pin, b_id, what: "give this order free of charge (complimentary)", openWithoutPin: true,
+  });
+  if (!approval.ok) throw Object.assign(new Error(approval.message), { status: approval.status });
+  return { reason: r, approvedBy: approval.approver?.u_id ?? null };
 }
 
 // Delivery partners a "delivery" order can be attributed to — a real,
@@ -483,6 +506,7 @@ export const updateOrder = async (req, res) => {
       approval_pin,
       credit_customer,
       credit_phone,
+      comp_reason,
       customer_name,
       customer_phone,
     } = req.body;
@@ -682,8 +706,12 @@ export const updateOrder = async (req, res) => {
     let credit;
     try { credit = creditCustomer(tender, credit_customer, credit_phone); }
     catch (e) { return res.status(400).json({ success: false, error: e.message }); }
+    let comp;
+    try { comp = await complimentary(req, tender, comp_reason, approval_pin, b_id); }
+    catch (e) { return res.status(e.status || 400).json({ success: false, error: e.message }); }
     let drawerId = null;
-    if (or_status === "completed" && tender) {
+    // Nothing is collected on a complimentary sale, so it belongs to no drawer.
+    if (or_status === "completed" && tender && tender !== "complimentary") {
       const drawer = await pool.query(
         `SELECT session_id FROM "CASH_SESSION"
          WHERE b_id = $1 AND opened_by = $2 AND status = 'open'`,
@@ -709,7 +737,9 @@ export const updateOrder = async (req, res) => {
          b_id               = $8,
          table_id           = $9,
          payment_method     = COALESCE($11, payment_method),
-         session_id         = COALESCE(session_id, $12),
+         -- A kitchen ticket is tied to the drawer when it is sent; given away
+         -- free, nothing was collected, so it leaves the drawer again.
+         session_id         = CASE WHEN $11::text = 'complimentary' THEN NULL ELSE COALESCE(session_id, $12) END,
          delivery_partner   = $13,
          discount_pct       = $14,
          service_fee        = $15,
@@ -719,7 +749,9 @@ export const updateOrder = async (req, res) => {
          credit_phone       = CASE WHEN $11::text IS NULL THEN credit_phone    WHEN $11::text = 'credit' THEN $19 ELSE NULL END,
          customer_name      = COALESCE($20, customer_name),
          customer_phone     = COALESCE($21, customer_phone),
-         packing_charge     = $22
+         packing_charge     = $22,
+         comp_reason        = CASE WHEN $11::text IS NULL THEN comp_reason      WHEN $11::text = 'complimentary' THEN $23 ELSE NULL END,
+         comp_approved_by   = CASE WHEN $11::text IS NULL THEN comp_approved_by WHEN $11::text = 'complimentary' THEN $24::int ELSE NULL END
        WHERE or_id = $10
        RETURNING *`,
       [
@@ -745,6 +777,8 @@ export const updateOrder = async (req, res) => {
         optionalText(customer_name, 120),
         optionalText(customer_phone, 30),
         resolvedPackingCharge,
+        comp.reason,
+        comp.approvedBy,
       ],
     );
 
@@ -1329,11 +1363,15 @@ export const createOrderWithItems = async (req, res) => {
   let credit;
   try { credit = creditCustomer(tender, order.credit_customer, order.credit_phone); }
   catch (e) { return res.status(400).json({ success: false, error: e.message }); }
+  let comp;
+  try { comp = await complimentary(req, tender, order.comp_reason, order.approval_pin, b_id); }
+  catch (e) { return res.status(e.status || 400).json({ success: false, error: e.message }); }
 
   // Attach the sale to the cashier's open drawer if they have one. Deliberately
   // not required: a missing shift must never stop a queue being served. The
   // close-out surfaces sales that belong to no drawer instead of losing them.
-  const drawer = await pool.query(
+  // A complimentary sale took no money, so it belongs to no drawer.
+  const drawer = tender === "complimentary" ? { rows: [] } : await pool.query(
     `SELECT session_id FROM "CASH_SESSION"
      WHERE b_id = $1 AND opened_by = $2 AND status = 'open'`,
     [b_id, order.u_id],
@@ -1361,8 +1399,8 @@ export const createOrderWithItems = async (req, res) => {
           discount_pct, service_fee, discount_approved_by,
           payment_method, session_id, kitchen_note, delivery_partner,
           delivery_charge, credit_customer, credit_phone, customer_name, customer_phone,
-          status_changed_at, packing_charge)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
+          status_changed_at, packing_charge, comp_reason, comp_approved_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
        RETURNING *`,
       [
         parseFloat(order.or_tax), parseFloat(order.or_totalcost),
@@ -1380,6 +1418,8 @@ export const createOrderWithItems = async (req, res) => {
         optionalText(order.customer_phone, 30),
         status === "completed" ? new Date() : null,
         packingCharge,
+        comp.reason,
+        comp.approvedBy,
       ],
     );
     const created = rows[0];
@@ -1426,6 +1466,7 @@ export const createOrderWithItems = async (req, res) => {
       summary: `Rang up order #${created.or_id} — ${Number(created["or_totalCostWtax"] ?? 0).toFixed(2)}`
              + ` (${created.or_type ?? "order"}${discountPct ? `, ${discountPct}% off` : ""}`
              + `${order.queued_at ? ", sent from offline queue" : ""})`
+             + (comp.reason ? ` — COMPLIMENTARY, free of charge: ${comp.reason}` : "")
              + (stock.short.length
                ? ` — beyond the stock count for ${stock.short.map((s) => s.name).join(", ")}; worth a recount`
                : ""),
@@ -1433,6 +1474,7 @@ export const createOrderWithItems = async (req, res) => {
                  lines: lines.length, queued_at: order.queued_at ?? null,
                  discount_pct: discountPct, service_fee: serviceFee,
                  discount_approved_by: discountApprover,
+                 complimentary: comp.reason ? { reason: comp.reason, approved_by: comp.approvedBy } : null,
                  // A sale the stock count could not cover is kept, and named
                  // here so the owner knows what to recount.
                  stock_shortfall: stock.short.length ? stock.short.map((s) => s.name) : null },

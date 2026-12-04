@@ -12,5 +12,5 @@
 /** SQL condition: the order (aliased `o`) is a sale whose money is in. */
 export const soldOrder = (o = "o") =>
   `(${o}.or_status <> 'cancelled' AND ${o}.folio_id IS NULL
-    AND NOT ((${o}.payment_method = 'credit' OR (${o}.or_type = 'delivery' AND ${o}.payment_method = 'cod'))
+    AND NOT ((${o}.payment_method IN ('credit', 'complimentary') OR (${o}.or_type = 'delivery' AND ${o}.payment_method = 'cod'))
              AND ${o}.cod_settlement_id IS NULL))`;

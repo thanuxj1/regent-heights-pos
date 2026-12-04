@@ -63,6 +63,7 @@ async function loadRefundable(db, req, id, { lock = false } = {}) {
   if (order.or_status === "cancelled") blocked = "This order was voided or deleted, so nothing was kept to refund.";
   else if (order.folio_id) blocked = "This order was charged to a room. Take it off the guest's bill instead.";
   else if (!order.payment_method) blocked = "This order has not been paid yet. Void it instead.";
+  else if (order.payment_method === "complimentary") blocked = "This order was given free of charge, so there is nothing to refund.";
   else if (order.payment_method === "credit" && !order.cod_settlement_id) blocked = "This credit sale has not been paid yet, so there is nothing to refund.";
   else if (order.or_type === "delivery" && order.payment_method === "cod" && !order.cod_settlement_id) blocked = "The rider has not handed this cash over yet, so there is nothing to refund.";
   else if (refunded >= total - 0.005) blocked = "This order has been refunded in full.";

@@ -71,14 +71,14 @@ export async function getSummary(req, res, next) {
                 -- Credit sales paid in the range, counted on the day they were paid.
                 COALESCE(SUM(COALESCE(o."or_totalCostWtax", o.or_totalcost, 0)) FILTER (WHERE o.payment_method = 'credit'), 0) AS credit_received,
                 COUNT(*) FILTER (WHERE o.payment_method = 'credit') AS credit_orders,
-                COUNT(*) FILTER (WHERE NOT ((o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date IS NULL)) AS orders
+                COUNT(*) FILTER (WHERE NOT ((o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date IS NULL)) AS orders
          FROM "ORDER" o
          LEFT JOIN "DELIVERY_COD_SETTLEMENT" cs ON cs.settlement_id = o.cod_settlement_id
          WHERE o.b_id = $1 AND o.folio_id IS NULL
            AND o.or_status <> 'cancelled'
            AND (
-             (NOT (o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND o.or_date BETWEEN $2::date AND $3::date)
-             OR ((o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date BETWEEN $2::date AND $3::date)
+             (NOT (o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND o.or_date BETWEEN $2::date AND $3::date)
+             OR ((o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date BETWEEN $2::date AND $3::date)
            )
            AND NOT EXISTS (${SHEET_DAY("COALESCE(cs.settled_date, o.or_date)", "o.b_id")})`,
         [b_id, from, to]
@@ -119,8 +119,8 @@ export async function getSummary(req, res, next) {
          LEFT JOIN "DELIVERY_COD_SETTLEMENT" cs ON cs.settlement_id = o.cod_settlement_id
          WHERE o.b_id = $1 AND o.folio_id IS NULL AND o.or_status <> 'cancelled'
            AND (
-             (NOT (o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND o.or_date BETWEEN $2::date AND $3::date)
-             OR ((o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date BETWEEN $2::date AND $3::date)
+             (NOT (o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND o.or_date BETWEEN $2::date AND $3::date)
+             OR ((o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date BETWEEN $2::date AND $3::date)
            )
            AND NOT EXISTS (${SHEET_DAY("COALESCE(cs.settled_date, o.or_date)", "o.b_id")})
          GROUP BY day ORDER BY day`,
@@ -256,6 +256,16 @@ export async function getSummary(req, res, next) {
       [b_id, from, to]
     );
     const refundsTotal = +refundDaily.rows.reduce((n, r) => n + num(r.total), 0).toFixed(2);
+
+    // Given away free of charge (migration 087): not revenue, not owed, never in
+    // a drawer. Shown on its own so the owner sees what was given and its value.
+    const comp = await pool.query(
+      `SELECT COUNT(*)::int AS orders, COALESCE(SUM(COALESCE(o."or_totalCostWtax", o.or_totalcost, 0)), 0) AS value
+       FROM "ORDER" o
+       WHERE o.b_id = $1 AND o.payment_method = 'complimentary' AND o.folio_id IS NULL
+         AND o.or_status <> 'cancelled' AND o.or_date BETWEEN $2::date AND $3::date`,
+      [b_id, from, to]
+    );
     const refundCount = refundDaily.rows.reduce((n, r) => n + r.n, 0);
 
     // Outside items (migration 075): bought elsewhere and sold on. What they
@@ -392,6 +402,8 @@ export async function getSummary(req, res, next) {
         imported: importedRest,
         // Already taken off "revenue" above: money handed back in the range.
         refunds: refundsTotal, refund_count: refundCount,
+        // Not in "revenue": the value of what was given away free of charge.
+        complimentary: { orders: comp.rows[0].orders, value: +num(comp.rows[0].value).toFixed(2) },
         costs: restCosts, cost_total: +restCostTotal.toFixed(2),
         profit: +(restRev - restCostTotal).toFixed(2),
       },
@@ -495,8 +507,8 @@ async function productProfitRows(b_id, from, to) {
      LEFT JOIN "category" c ON c.cat_id = p.cat_id
      WHERE o.b_id = $1 AND o.folio_id IS NULL AND o.or_status <> 'cancelled'
        AND (
-         (NOT (o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND o.or_date BETWEEN $2::date AND $3::date)
-         OR ((o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date BETWEEN $2::date AND $3::date)
+         (NOT (o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND o.or_date BETWEEN $2::date AND $3::date)
+         OR ((o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date BETWEEN $2::date AND $3::date)
        )
      GROUP BY 1, 2, 3
      ORDER BY 5 DESC`,
@@ -826,7 +838,7 @@ export async function getSalesSummary(req, res, next) {
     const from = req.query.from || daysAgo(29);
     const to   = req.query.to   || todayStr();
 
-    const [folio, walkIn, imported, refunds] = await Promise.all([
+    const [folio, walkIn, imported, refunds, comp] = await Promise.all([
       pool.query(
         `SELECT fi.item_date AS day,
                 CASE fi.source WHEN 'meal' THEN 'meal' WHEN 'restaurant' THEN 'restaurant' WHEN 'bar' THEN 'restaurant'
@@ -847,8 +859,8 @@ export async function getSalesSummary(req, res, next) {
          LEFT JOIN "DELIVERY_COD_SETTLEMENT" cs ON cs.settlement_id = o.cod_settlement_id
          WHERE o.b_id = $1 AND o.folio_id IS NULL AND o.or_status <> 'cancelled'
            AND (
-             (NOT (o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND o.or_date BETWEEN $2::date AND $3::date)
-             OR ((o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date BETWEEN $2::date AND $3::date)
+             (NOT (o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND o.or_date BETWEEN $2::date AND $3::date)
+             OR ((o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date BETWEEN $2::date AND $3::date)
            )
            AND NOT EXISTS (${SHEET_DAY("COALESCE(cs.settled_date, o.or_date)", "o.b_id")})
          GROUP BY 1`,
@@ -869,13 +881,24 @@ export async function getSalesSummary(req, res, next) {
          GROUP BY 1`,
         [b_id, from, to]
       ),
+      // Given away free of charge: beside the sheet, never inside its TOTAL.
+      pool.query(
+        `SELECT o.or_date AS day, COUNT(*)::int AS n, SUM(COALESCE(o."or_totalCostWtax", o.or_totalcost, 0)) AS total
+         FROM "ORDER" o
+         WHERE o.b_id = $1 AND o.payment_method = 'complimentary' AND o.folio_id IS NULL
+           AND o.or_status <> 'cancelled' AND o.or_date BETWEEN $2::date AND $3::date
+         GROUP BY 1`,
+        [b_id, from, to]
+      ),
     ]);
 
     const keyOfLine = Object.fromEntries(SHEET_COLUMNS.map(([k, label]) => [label, k]));
     const rows = {};
+    const blank = (d) => ({ day: d, ...Object.fromEntries(SHEET_COLUMNS.map(([k]) => [k, 0])), total: 0,
+                            complimentary: 0, complimentary_orders: 0, imported: false });
     const add = (day, col, amount, isImported = false) => {
       const d = dayOf(day);
-      const r = (rows[d] ||= { day: d, ...Object.fromEntries(SHEET_COLUMNS.map(([k]) => [k, 0])), total: 0, imported: false });
+      const r = (rows[d] ||= blank(d));
       r[col] += num(amount);
       r.total += num(amount);
       if (isImported) r.imported = true;
@@ -884,16 +907,22 @@ export async function getSalesSummary(req, res, next) {
     walkIn.rows.forEach((r) => add(r.day, "restaurant", r.total));
     refunds.rows.forEach((r) => add(r.day, "restaurant", -num(r.total)));
     imported.rows.forEach((r) => add(r.day, keyOfLine[r.line] || "room", r.total, true));
+    comp.rows.forEach((r) => {
+      const d = dayOf(r.day);
+      const row = (rows[d] ||= blank(d));
+      row.complimentary += num(r.total);
+      row.complimentary_orders += r.n;
+    });
     // Every date gets its row, as on the sheet, a quiet day showing zeros.
     // Capped so a mistyped range cannot ask for thousands of empty rows.
     for (let d = new Date(`${from}T00:00:00Z`), n = 0; d <= new Date(`${to}T00:00:00Z`) && n < 400; d.setUTCDate(d.getUTCDate() + 1), n++) {
       const key = d.toISOString().slice(0, 10);
-      rows[key] ||= { day: key, ...Object.fromEntries(SHEET_COLUMNS.map(([k]) => [k, 0])), total: 0, imported: false };
+      rows[key] ||= blank(key);
     }
 
     const round = (r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, typeof v === "number" ? +v.toFixed(2) : v]));
     const days = Object.values(rows).sort((a, b) => a.day.localeCompare(b.day)).map(round);
-    const totals = round(Object.fromEntries([...SHEET_COLUMNS.map(([k]) => k), "total"]
+    const totals = round(Object.fromEntries([...SHEET_COLUMNS.map(([k]) => k), "total", "complimentary", "complimentary_orders"]
       .map((k) => [k, days.reduce((n, d) => n + d[k], 0)])));
 
     res.json({
@@ -951,7 +980,7 @@ export async function getTransactions(req, res, next) {
          LEFT JOIN "CUSTOMER" c ON c.cust_id = o.cust_id
          LEFT JOIN "User" u     ON u.u_id = o.u_id
          WHERE o.b_id = $1 AND o.folio_id IS NULL AND o.or_status <> 'cancelled'
-           AND NOT (o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod'))
+           AND NOT (o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod'))
            AND o.or_date BETWEEN $2::date AND $3::date
          ORDER BY o.or_date DESC, o.or_id DESC`,
         [b_id, from, to]

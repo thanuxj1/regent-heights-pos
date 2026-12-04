@@ -110,8 +110,8 @@ export async function getExpenseSummary(req, res, next) {
            LEFT JOIN "DELIVERY_COD_SETTLEMENT" cs ON cs.settlement_id = o.cod_settlement_id
           WHERE o.folio_id IS NULL AND o.or_status <> 'cancelled'
             AND (
-              (NOT (o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND EXTRACT(YEAR FROM o.or_date) = $1)
-              OR ((o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date IS NOT NULL AND EXTRACT(YEAR FROM cs.settled_date) = $1)
+              (NOT (o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND EXTRACT(YEAR FROM o.or_date) = $1)
+              OR ((o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date IS NOT NULL AND EXTRACT(YEAR FROM cs.settled_date) = $1)
             )${o.where}`, o.params),
       // Money paid to suppliers is money out too, even though it is not typed
       // in on this page — it is recorded against purchase orders.
@@ -159,8 +159,8 @@ export async function getExpenseSummary(req, res, next) {
            LEFT JOIN "DELIVERY_COD_SETTLEMENT" cs ON cs.settlement_id = o.cod_settlement_id
           WHERE o.folio_id IS NULL AND o.or_status <> 'cancelled'
             AND (
-              (NOT (o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND EXTRACT(YEAR FROM o.or_date) = $1)
-              OR ((o.payment_method = 'credit' OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date IS NOT NULL AND EXTRACT(YEAR FROM cs.settled_date) = $1)
+              (NOT (o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND EXTRACT(YEAR FROM o.or_date) = $1)
+              OR ((o.payment_method IN ('credit', 'complimentary') OR (o.or_type = 'delivery' AND o.payment_method = 'cod')) AND cs.settled_date IS NOT NULL AND EXTRACT(YEAR FROM cs.settled_date) = $1)
             )${o.where}
           GROUP BY 1`, o.params),
       pool.query(

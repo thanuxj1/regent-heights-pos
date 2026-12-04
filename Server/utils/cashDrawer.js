@@ -42,6 +42,7 @@ export async function sessionTotals(db, session_id) {
            WHERE payment_method = ANY($2::text[]) AND or_status <> 'cancelled') AS cash_orders,
          COALESCE(SUM("or_totalCostWtax") FILTER (
            WHERE (payment_method IS NULL OR payment_method <> ALL($2::text[]))
+             AND payment_method IS DISTINCT FROM 'complimentary' -- given free: nothing taken at all
              AND or_status <> 'cancelled'), 0) AS non_cash_sales,
          COALESCE(SUM("or_totalCostWtax") FILTER (WHERE or_status = 'cancelled'), 0) AS voided_value,
          COUNT(*) FILTER (WHERE or_status = 'cancelled') AS voided_orders,

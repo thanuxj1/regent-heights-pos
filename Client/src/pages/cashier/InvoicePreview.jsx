@@ -63,7 +63,8 @@ const InvoicePreview = () => {
   };
 
   // A credit bill is handed over unpaid: print it, record no payment. The money
-  // is recorded on Credit Sales when the customer pays.
+  // is recorded on Credit Sales when the customer pays. A complimentary bill the
+  // same way: nothing is collected, so no payment is recorded.
   const handleCreditBill = () => {
     try {
       printReceipt(invoice);
@@ -250,13 +251,30 @@ const InvoicePreview = () => {
                 <span>Grand Total</span>
                 <span className="text-xl tracking-tight sm:text-2xl">LKR {grandTotal}</span>
               </div>
+              {invoice.complimentary && (
+                <>
+                  <div className="flex items-center justify-between">
+                    <span>Complimentary</span>
+                    <span className="font-semibold text-violet-600">- LKR {grandTotal}</span>
+                  </div>
+                  <div className="flex items-center justify-between text-sm font-semibold text-slate-900">
+                    <span>To pay</span>
+                    <span>LKR 0.00</span>
+                  </div>
+                </>
+              )}
             </div>
           </section>
 
           <section className="flex flex-col gap-2.5 rounded-2xl border border-emerald-200 bg-emerald-50 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <div className="text-[9px] font-semibold uppercase tracking-[0.18em] text-slate-500">Payment Method</div>
-              {invoice.credit ? (
+              {invoice.complimentary ? (
+                <>
+                  <div className="mt-1 text-sm font-semibold text-violet-600 sm:text-base">Complimentary — free of charge</div>
+                  <div className="mt-0.5 text-xs text-slate-600">{invoice.complimentary.reason}</div>
+                </>
+              ) : invoice.credit ? (
                 <>
                   <div className="mt-1 text-sm font-semibold text-amber-600 sm:text-base">Credit — to be paid later</div>
                   <div className="mt-0.5 text-xs text-slate-600">
@@ -272,11 +290,13 @@ const InvoicePreview = () => {
             </div>
             <button
               type="button"
-              onClick={invoice.credit ? handleCreditBill : handlePay}
+              onClick={invoice.credit || invoice.complimentary ? handleCreditBill : handlePay}
               disabled={isPaid}
               className="inline-flex items-center justify-center rounded-xl bg-[#55C24A] px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-[#49b03f] disabled:cursor-default disabled:opacity-70 sm:text-sm"
             >
-              {invoice.credit ? (isPaid ? "DONE" : "PRINT CREDIT BILL") : isPaid ? "PAID" : "PAY NOW"}
+              {invoice.complimentary
+                ? (isPaid ? "DONE" : "PRINT COMPLIMENTARY BILL")
+                : invoice.credit ? (isPaid ? "DONE" : "PRINT CREDIT BILL") : isPaid ? "PAID" : "PAY NOW"}
             </button>
           </section>
 

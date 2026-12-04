@@ -226,10 +226,23 @@ export const printReceipt = (invoice, { onDone } = {}) => {
             <span>LKR ${total}</span>
           </div>
 
+          ${invoice.complimentary ? `
+          <div class="row">
+            <span>Complimentary</span>
+            <span>- LKR ${total}</span>
+          </div>
+          <div class="row grand-total">
+            <span>To pay</span>
+            <span>LKR 0.00</span>
+          </div>
+          ` : ""}
+
         </div>
 
         <div class="payment">
-          ${invoice.credit
+          ${invoice.complimentary
+            ? `COMPLIMENTARY — FREE OF CHARGE${invoice.complimentary.reason ? `<br/>${escapeHtml(invoice.complimentary.reason)}` : ""}`
+            : invoice.credit
             ? `CREDIT — TO BE PAID LATER<br/>${escapeHtml(invoice.credit.customer)}${invoice.credit.phone ? ` · ${escapeHtml(invoice.credit.phone)}` : ""}`
             : invoice.paymentMethod}
         </div>

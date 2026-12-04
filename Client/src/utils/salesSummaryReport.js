@@ -25,8 +25,9 @@ export function salesSummaryTitle(from, to) {
 }
 
 const fmt = (n) => Number(n || 0).toLocaleString("en-LK", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const heads = (report) => ["DATE", ...report.columns.map((c) => c.label.toUpperCase()), "TOTAL"];
-const values = (report, r) => [...report.columns.map((c) => r[c.key]), r.total];
+// COMPLIMENTARY (given away free of charge) sits after TOTAL and is not part of it.
+const heads = (report) => ["DATE", ...report.columns.map((c) => c.label.toUpperCase()), "TOTAL", "COMPLIMENTARY"];
+const values = (report, r) => [...report.columns.map((c) => r[c.key]), r.total, r.complimentary ?? 0];
 
 export function downloadSalesSummaryCsv(report, from, to) {
   const rows = [
@@ -44,7 +45,7 @@ export function downloadSalesSummaryPdf(report, from, to, propertyName = "") {
   doc.setFont("helvetica", "bold").setFontSize(14);
   doc.text(salesSummaryTitle(from, to), W / 2, 14, { align: "center" });
   doc.setFont("helvetica", "normal").setFontSize(9).setTextColor(90);
-  doc.text([propertyName, "Amounts in LKR. Days marked * are from the old sales sheets."].filter(Boolean).join("  ·  "), W / 2, 20, { align: "center" });
+  doc.text([propertyName, "Amounts in LKR. Days marked * are from the old sales sheets. Complimentary = given free of charge, not in TOTAL."].filter(Boolean).join("  ·  "), W / 2, 20, { align: "center" });
   doc.setTextColor(0);
   autoTable(doc, {
     startY: 25, margin: { left: 10, right: 10 },

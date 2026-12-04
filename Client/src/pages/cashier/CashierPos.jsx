@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState, useRef } from "react"
 import { useNavigate } from "react-router-dom";
 import {
   FaBed,
+  FaGift,
   FaCalculator,
   FaCreditCard,
   FaFileInvoiceDollar,
@@ -78,7 +79,9 @@ const ALL_ITEMS = { cat_id: "all", cat_name: "All Items" };
 const DISCOUNT_LIMIT_PCT = 0;
 // What each payment button is stored as on the sale. "Credit" is food given to
 // someone the house knows, paid later; it is recorded on Credit Sales.
-const TENDER_OF = { Cash: "cash", Card: "card", Bank: "bank_transfer", Credit: "credit", Room: "room" };
+// "Complimentary" is given away free of charge: the sale keeps its items at
+// their prices (stock goes out, the value is known) but nothing is collected.
+const TENDER_OF = { Cash: "cash", Card: "card", Bank: "bank_transfer", Credit: "credit", Room: "room", Complimentary: "complimentary" };
 const tenderOf = (label) => TENDER_OF[label] || String(label || "cash").toLowerCase();
 // How a delivery's customer pays: the rider's cash or card, a transfer, or credit.
 // [stored value, name on the bill, short tile label, icon]
@@ -92,6 +95,7 @@ const DELIVERY_PAY_LABEL = Object.fromEntries(DELIVERY_PAY.map(([value, label]) 
 /** What a saved order's tender says on a bill or a card. */
 const paidByLabel = (method) => ({
   cod: "Cash on delivery", card: "Card", cash: "Cash", bank_transfer: "Bank transfer", credit: "Credit", room: "Room",
+  complimentary: "Complimentary",
 }[method] || method || "");
 
 /** Roles that are their own approval. */
@@ -154,11 +158,15 @@ const CashierPos = () => {
   // Who is taking the food on credit: their name goes on the bill and on Credit Sales.
   const [creditName, setCreditName] = useState("");
   const [creditPhone, setCreditPhone] = useState("");
+  // Who a complimentary (free of charge) sale is for, or why — on the bill and the reports.
+  const [compReason, setCompReason] = useState("");
   // Who a delivery is for, optionally — on the bill and the kitchen ticket.
   const [deliveryCustomer, setDeliveryCustomer] = useState("");
   const [deliveryCustomerPhone, setDeliveryCustomerPhone] = useState("");
   // A credit sale at the till, or a delivery the customer pays for later.
   const isCreditSale = () => (orderType === "delivery" ? deliveryPaymentMethod === "credit" : paymentMethod === "Credit");
+  // Given away free of charge, at the till (a delivery is always paid for).
+  const isCompSale = () => orderType !== "delivery" && paymentMethod === "Complimentary";
   // A delivery's customer: on credit it is whoever owes it, otherwise the
   // optional name and number typed for the bill.
   const customerFields = () => {
@@ -174,7 +182,7 @@ const CashierPos = () => {
   };
   const creditFields = (method) => (tenderOf(method) === "credit"
     ? { credit_customer: creditName.trim(), credit_phone: creditPhone.trim() || null }
-    : {});
+    : tenderOf(method) === "complimentary" ? { comp_reason: compReason.trim() } : {});
   const [orderType, setOrderType] = useState("takeaway");
   // How a delivery order was paid — the rider collects it, not this till, so
   // it's tracked separately from the Cash/Card/Room buttons above.
@@ -387,6 +395,7 @@ const CashierPos = () => {
         credit: ord.payment_method === "credit"
           ? { customer: ord.credit_customer || "", phone: ord.credit_phone || "" }
           : null,
+        complimentary: ord.payment_method === "complimentary" ? { reason: ord.comp_reason || "" } : null,
       });
     } catch (err) {
       setError(err?.response?.data?.message || err.message || "Could not print the bill");
@@ -1006,10 +1015,15 @@ const CashierPos = () => {
       setError(DELIVERY_CHARGE_PROMPT);
       return;
     }
+    if (isCompSale() && !compReason.trim()) {
+      setError("Write who this is for, or why it is free. It goes on the bill and in the reports.");
+      return;
+    }
     // Ask for the manager's PIN before anything is sent, rather than letting the
     // cashier reach the end of a sale and be refused in front of the customer.
     // Asked fresh each time: a manager may have set or removed their PIN since.
-    if (Number(discountPct || 0) > DISCOUNT_LIMIT_PCT && !approvalPinRef.current && !isManager
+    // Giving an order away free needs the same approval as a discount.
+    if ((Number(discountPct || 0) > DISCOUNT_LIMIT_PCT || isCompSale()) && !approvalPinRef.current && !isManager
         && await refreshDiscountPin()) {
       setPinEntry("");
       setPinPromptOpen(true);
@@ -1256,6 +1270,7 @@ const CashierPos = () => {
                 ? DELIVERY_PAY_LABEL[deliveryPaymentMethod] || deliveryPaymentMethod
                 : effectivePaymentMethod === "Bank" ? "Bank transfer" : effectivePaymentMethod,
               credit: isCreditSale() ? { customer: creditName.trim(), phone: creditPhone.trim() } : null,
+              complimentary: isCompSale() ? { reason: compReason.trim() } : null,
               customer: isDelivery && customerFields().customer_name
                 ? { name: customerFields().customer_name, phone: customerFields().customer_phone }
                 : null,
@@ -1308,6 +1323,9 @@ const CashierPos = () => {
       setDeliveryCustomer("");
       setDeliveryCustomerPhone("");
       setCreditPhone("");
+      setCompReason("");
+      // A free order is a one-off: the next sale starts back on Cash.
+      if (paymentMethod === "Complimentary") setPaymentMethod("Cash");
       navigate("/cashier/invoice-preview", {
         state: {
           orderId,
@@ -1322,6 +1340,7 @@ const CashierPos = () => {
           credit: isCreditSale()
             ? { customer: creditName.trim(), phone: creditPhone.trim() }
             : null,
+          complimentary: isCompSale() ? { reason: compReason.trim() } : null,
           customer: isDelivery && customerFields().customer_name
             ? { name: customerFields().customer_name, phone: customerFields().customer_phone }
             : null,
@@ -1683,8 +1702,10 @@ const CashierPos = () => {
             <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-xl">
               <h3 className="text-lg font-semibold text-slate-800">Manager approval needed</h3>
               <p className="mt-1 text-sm text-slate-500">
-                A {Number(discountPct)}% discount is over the {DISCOUNT_LIMIT_PCT}% limit.
-                Ask a manager to enter their PIN.
+                {isCompSale()
+                  ? "Giving this order free of charge (complimentary) needs a manager's approval."
+                  : `A ${Number(discountPct)}% discount is over the ${DISCOUNT_LIMIT_PCT}% limit.`}
+                {" "}Ask a manager to enter their PIN.
               </p>
               {pinError && (
                 <p className="mt-3 rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-sm font-medium text-red-700">
@@ -2254,17 +2275,32 @@ const CashierPos = () => {
               ) : (
                 <div>
                   <h3 className="mb-1.5 text-[11px] font-semibold uppercase tracking-wide text-slate-500">Payment</h3>
-                  <div className="grid grid-cols-5 gap-1.5">
+                  {/* Left/Right arrows move along the row; Enter or Space picks. */}
+                  <div
+                    className="grid grid-cols-6 gap-1.5"
+                    role="group"
+                    aria-label="Payment method"
+                    onKeyDown={(e) => {
+                      if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                      const tiles = [...e.currentTarget.querySelectorAll("button")];
+                      const at = tiles.indexOf(document.activeElement);
+                      if (at < 0) return;
+                      e.preventDefault();
+                      tiles[(at + (e.key === "ArrowRight" ? 1 : tiles.length - 1)) % tiles.length].focus();
+                    }}
+                  >
                     {[
                       ["Cash", FaMoneyBillWave],
                       ["Card", FaCreditCard],
                       ["Bank", FaUniversity],
                       ["Credit", FaFileInvoiceDollar],
                       ["Room", FaBed],
+                      ["Complimentary", FaGift],
                     ].map(([method, Icon]) => (
                       <button
                         key={method}
                         type="button"
+                        title={method === "Complimentary" ? "Complimentary — free of charge" : undefined}
                         aria-pressed={paymentMethod === method}
                         onClick={() => {
                           setPaymentMethod(method);
@@ -2283,12 +2319,32 @@ const CashierPos = () => {
                         }`}
                       >
                         <Icon size={15} className={paymentMethod === method ? "text-[#1F9254]" : "text-slate-400"} />
-                        {method}
+                        <span className={method === "Complimentary" ? "max-w-full truncate text-[10px] tracking-tight" : undefined}>
+                          {method}
+                        </span>
                       </button>
                     ))}
                   </div>
 
                   {paymentMethod === "Credit" && renderCreditInputs()}
+                  {paymentMethod === "Complimentary" && (
+                    <div className="mt-2 space-y-1.5 rounded-xl border border-violet-200 bg-violet-50/60 p-2.5">
+                      <input
+                        type="text"
+                        value={compReason}
+                        maxLength={200}
+                        onChange={(e) => setCompReason(e.target.value)}
+                        placeholder="Who is it for, or why? (required)"
+                        aria-label="Complimentary reason"
+                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs outline-none focus:border-emerald-400"
+                      />
+                      <p className="text-[11px] leading-relaxed text-violet-900/80">
+                        Free of charge. Items and stock are recorded at their prices; nothing is taken,
+                        so it is not in the takings or the drawer. Shown as Complimentary in Reports.
+                        {!isManager && discountPinNeeded ? " Needs a manager's PIN." : ""}
+                      </p>
+                    </div>
+                  )}
 
                   {/* Charging to a room is not a way of paying — it is a way of
                       deferring payment onto the guest's folio, so the room has
@@ -2487,7 +2543,9 @@ const CashierPos = () => {
                     ? (chargeRoom ? `Charge to Room ${chargeRoom.room_number}` : "Charge to room")
                     : isCreditSale()
                       ? `Give on credit · LKR ${total.toFixed(2)}`
-                      : `Checkout · LKR ${total.toFixed(2)}`}
+                      : isCompSale()
+                        ? `Give free of charge · LKR ${total.toFixed(2)}`
+                        : `Checkout · LKR ${total.toFixed(2)}`}
               </button>
             </div>
           </aside>
@@ -2890,6 +2948,8 @@ const CashierPos = () => {
                                 ? "Paid — rider handed over the cash"
                                 : o.payment_method === "credit"
                                   ? `On credit${o.credit_customer ? ` — ${o.credit_customer}` : ""} · paid later on Credit Sales`
+                                  : o.payment_method === "complimentary"
+                                  ? `Complimentary — free of charge${o.comp_reason ? ` · ${o.comp_reason}` : ""}`
                                   : "Paid by " + paidByLabel(o.payment_method).toLowerCase()}
                             </div>
                           ) : null}

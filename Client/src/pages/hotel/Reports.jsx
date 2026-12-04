@@ -233,6 +233,7 @@ export default function Reports() {
       line("  of which delivery charges", money(d.restaurant.delivery_charges ?? 0), "Already included in revenue"),
       line("  of which packing charges", money(d.restaurant.packing_charges ?? 0), "Takeaway and delivery — already included in revenue"),
       line("  less refunds handed back", money(-(d.restaurant.refunds ?? 0)), `${d.restaurant.refund_count ?? 0} refund(s) — already taken off revenue, on the day each was given`),
+      line("Complimentary / free of charge (not in revenue)", money(d.restaurant.complimentary?.value ?? 0), `${d.restaurant.complimentary?.orders ?? 0} order(s) given away — value at menu prices, nothing collected`),
       line("  Food and drink bought", money(d.restaurant.costs.food_and_drink_bought), "Ingredients and resale products, as paid to suppliers"),
       line("  Food wasted", money(d.restaurant.costs.food_wasted)),
       line("  Raw materials, packaging, delivery costs", money(d.restaurant.costs.raw_materials_packaging_delivery), "Recorded expenses"),
@@ -385,6 +386,13 @@ export default function Reports() {
                         <strong style={{ color: "#B91C1C" }}>−{money(data.by_department.restaurant.refunds)}</strong>
                         {" "}({data.by_department.restaurant.refund_count} refund(s))</>
                     )}
+                    {data.by_department?.restaurant.complimentary?.orders > 0 && (
+                      <><br /><span style={{ color: "#7C3AED" }}>
+                        Not in revenue: complimentary / free of charge{" "}
+                        <strong>{money(data.by_department.restaurant.complimentary.value)}</strong>
+                        {" "}({data.by_department.restaurant.complimentary.orders} order(s) given away)
+                      </span></>
+                    )}
                     {payables && data.receivables?.cod_outstanding > 0 && (
                       <><br /><span style={{ color: "#B45309" }}>
                         Not counted yet: {money(data.receivables.cod_outstanding)} of cash on delivery still with riders.
@@ -523,12 +531,15 @@ export default function Reports() {
                   Laid out like the daily sales sheet. Room revenue includes tax, extra guests, late check-out and other bill lines;
                   Restaurant includes food and drinks charged to rooms. Café and Rice &amp; curry come from the old sheets only —
                   since go-live they are part of Restaurant. Days marked <em>old report</em> are from the old sheets. Amounts in LKR.
+                  Complimentary is what was given away free of charge, at menu prices — beside the sheet, not in its total.
                 </div>
                 <div style={{ overflowX: "auto" }}>
                   <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 860 }}>
                     <thead><tr style={{ background: "#F8FAFC" }}>
                       {["Date", ...sheet.columns.map(c => c.label), "Total"].map(h =>
                         <th key={h} style={{ ...th, textAlign: h === "Date" ? "left" : "right", textTransform: "uppercase" }}>{h}</th>)}
+                      <th style={{ ...th, textAlign: "right", textTransform: "uppercase", color: "#7C3AED" }}
+                        title="Given away free of charge, at menu prices. Not in the total.">Complimentary</th>
                     </tr></thead>
                     <tbody>
                       {sheet.days.map(d => (
@@ -540,6 +551,8 @@ export default function Reports() {
                           </td>
                           {sheet.columns.map(c => <td key={c.key} style={{ ...td, textAlign: "right", whiteSpace: "nowrap" }}>{amount(d[c.key])}</td>)}
                           <td style={{ ...td, textAlign: "right", fontWeight: 700, whiteSpace: "nowrap" }}>{amount(d.total)}</td>
+                          <td style={{ ...td, textAlign: "right", whiteSpace: "nowrap", color: "#7C3AED" }}
+                            title={d.complimentary_orders ? `${d.complimentary_orders} order(s) given away` : undefined}>{amount(d.complimentary)}</td>
                         </tr>
                       ))}
                     </tbody>
@@ -547,6 +560,7 @@ export default function Reports() {
                       <td style={td}>TOTAL</td>
                       {sheet.columns.map(c => <td key={c.key} style={{ ...td, textAlign: "right", fontWeight: 700, whiteSpace: "nowrap" }}>{amount(sheet.totals[c.key])}</td>)}
                       <td style={{ ...td, textAlign: "right", fontWeight: 700, color: "#065F46", whiteSpace: "nowrap" }}>{amount(sheet.totals.total)}</td>
+                      <td style={{ ...td, textAlign: "right", fontWeight: 700, color: "#7C3AED", whiteSpace: "nowrap" }}>{amount(sheet.totals.complimentary)}</td>
                     </tr></tfoot>
                   </table>
                 </div>
