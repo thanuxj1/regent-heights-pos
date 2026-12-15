@@ -355,6 +355,14 @@ export default function BookingDetail() {
   const balance = folio ? folio.balance_due : Number(booking.grand_total || 0) - Number(booking.paid_total || 0);
   const canCheckIn  = ["confirmed", "tentative"].includes(booking.status);
   const canCheckOut = booking.status === "checked_in";
+  // Extend Stay: the earliest new check-out is the day after the current one,
+  // and never before tomorrow (a guest already past their date stays tonight).
+  const shiftDay = (d, n) => { const x = new Date(`${d}T00:00:00`); x.setDate(x.getDate() + n); return ymd(x); };
+  const extendFrom = (() => {
+    const next = shiftDay(ymd(booking.check_out_date), 1);
+    const tomorrow = shiftDay(ymd(new Date()), 1);
+    return next > tomorrow ? next : tomorrow;
+  })();
   // Every physically free room of the type, offered for assignment — including
   // one only "unavailable" because another type-only reservation is also
   // counting on it (blocked_by.status === "reserved"). That guest hasn't been
@@ -465,7 +473,7 @@ export default function BookingDetail() {
               )}
               {canCheckOut && (
                 <>
-                  <button onClick={() => setExtending({ date: "", busy: false, error: "" })} style={btn("ghost")}>📅 Extend Stay</button>
+                  <button onClick={() => setExtending({ date: extendFrom, busy: false, error: "" })} style={btn("ghost")}>📅 Extend Stay</button>
                   <button onClick={() => setShowCharge(true)} style={btn("ghost")}>+ Post Charge</button>
                   <button onClick={() => doCheckOut(false)} disabled={busy === "check-out"} style={btn("warn")}>
                     {busy === "check-out" ? "Checking out…" : "→ Check Out"}
@@ -524,12 +532,8 @@ export default function BookingDetail() {
           )}
 
           {extending && (() => {
-            // The earliest new date: the day after the current check-out, and never
-            // before tomorrow (a guest already past their date stays at least tonight).
-            const addDays = (d, n) => { const x = new Date(`${d}T00:00:00`); x.setDate(x.getDate() + n); return ymd(x); };
             const outDay = ymd(booking.check_out_date);
-            const tomorrow = addDays(ymd(new Date()), 1);
-            const minDate = addDays(outDay, 1) > tomorrow ? addDays(outDay, 1) : tomorrow;
+            const minDate = extendFrom;
             const extra = extending.date
               ? Math.round((new Date(`${extending.date}T00:00:00`) - new Date(`${outDay}T00:00:00`)) / 86400000) : 0;
             const perNight = (booking.rooms || []).reduce((s, r) => s + Number(r.rate_per_night || 0), 0);
@@ -546,11 +550,28 @@ export default function BookingDetail() {
                   <label style={{ ...label, marginBottom: 4 }}>New check-out date</label>
                   <input type="date" autoFocus min={minDate} value={extending.date}
                     onChange={(e) => setExtending({ ...extending, date: e.target.value, error: "" })}
-                    style={{ ...input, marginBottom: 12 }} />
+                    style={{ ...input, marginBottom: 8 }} />
+                  {/* Not sure how long they'll stay? Add a night at a time, each morning. */}
+                  <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
+                    {[1, 2, 3].map((n) => {
+                      const d = shiftDay(minDate, n - 1);
+                      const on = extending.date === d;
+                      return (
+                        <button key={n} type="button" onClick={() => setExtending({ ...extending, date: d, error: "" })}
+                          style={{ ...btn("ghost"), flex: 1, padding: "6px 0", fontSize: 12.5,
+                                   ...(on ? { background: "#EFF6FF", borderColor: "#93C5FD", color: "#1E40AF", fontWeight: 700 } : {}) }}>
+                          to {dmy(`${d}T00:00:00`).replace(/ \d{4}$/, "")}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div style={{ fontSize: 12, color: "#64748B", marginBottom: 12, lineHeight: 1.5 }}>
+                    Not sure when they'll leave? Add one night now, and again each morning they stay.
+                  </div>
                   {extra > 0 && (
                     <div style={{ fontSize: 12.5, color: "#1E40AF", background: "#EFF6FF", border: "1px solid #BFDBFE",
                                   borderRadius: 8, padding: "8px 10px", lineHeight: 1.6 }}>
-                      <strong>{extra} extra night{extra === 1 ? "" : "s"}</strong> go on the bill: room {money(roomPart)}
+                      <strong>{extra} extra night{extra === 1 ? "" : "s"}</strong> {extra === 1 ? "goes" : "go"} on the bill: room {money(roomPart)}
                       {taxPct > 0 ? ` + ${taxPct}% tax` : ""}
                       {Number(booking.meal_charges) > 0 ? ", the meal plan" : ""}
                       {Number(booking.person_charges) > 0 ? ", extra guests" : ""}
