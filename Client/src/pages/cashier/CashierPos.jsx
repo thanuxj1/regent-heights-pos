@@ -1081,12 +1081,19 @@ const CashierPos = () => {
             order_id: editingOrderId,
             room_id: Number(chargeRoomId),
             tax_pct: Number((effectiveTaxRate * 100).toFixed(2)),
+            // The service charge on screen goes on the guest's bill with the order.
+            service_fee: Number(serviceFee || 0),
           });
         } else {
           res = await createRoomServiceOrder({
             room_id: Number(chargeRoomId),
             tax_pct: Number((effectiveTaxRate * 100).toFixed(2)),
             items: cart.map(saleLine),
+            // What the cashier sees is what the guest is billed: the service
+            // charge and the discount were both left behind before.
+            service_fee: Number(serviceFee || 0),
+            discount_pct: Number(discountPct || 0),
+            ...(approvalPinRef.current ? { approval_pin: approvalPinRef.current } : {}),
           });
         }
         // printKotAtTill(order, items, meta) — three arguments. Passing one
@@ -1112,6 +1119,8 @@ const CashierPos = () => {
         setChargeRoomId("");
         setPaymentMethod("Cash");
         setError("");
+        // One approval, one sale, as at the till.
+        approvalPinRef.current = "";
         setSuccessNote(
           `Charged to Room ${room?.room_number ?? ""} — ${room?.guest_name ?? "guest"}. It will appear on their bill at check-out.`,
         );

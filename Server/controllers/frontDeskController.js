@@ -10,6 +10,23 @@ import { requireApproval, DISCOUNT_APPROVAL_PCT } from "../utils/approval.js";
 import { hasKitchenScreen } from "../utils/kitchenScreen.js";
 import { isOutsideLine, readOutsideLine } from "../utils/outsideItem.js";
 
+/**
+ * A service charge the till added, as an amount. It goes on the room bill with
+ * the order: charging a room used to drop it, so the desk had to post it again
+ * by hand. Never negative, never more than the order itself.
+ */
+function serviceFeeFrom(v, subtotal) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return +Math.min(n, Math.max(0, subtotal)).toFixed(2);
+}
+
+/** "Room service — order #12", plus the service charge when there is one. */
+const roomServiceLine = (orderId, serviceFee, notes) =>
+  `Room service — order #${orderId}${serviceFee > 0 ? ` (incl. service charge ${serviceFee.toFixed(2)})` : ""}`
+  + (notes ? ` (${notes})` : "");
+
+
 const num = (v, d = 0) => { const n = Number(v); return Number.isFinite(n) ? n : d; };
 // The hotel's day, not GMT's. See utils/hotelTime.js.
 const todayStr = () => hotelToday();
@@ -288,7 +305,7 @@ export async function createRoomServiceOrder(req, res, next) {
   let client;
   try {
     client = await pool.connect();
-    const { room_id, items, notes, tax_pct, discount_pct, approval_pin } = req.body;
+    const { room_id, items, notes, tax_pct, discount_pct, approval_pin, service_fee } = req.body;
     if (!room_id) { res.status(400); return next(new Error("room_id is required")); }
     await assertInScope(req, res, { table: "ROOM", idColumn: "room_id", id: room_id });
     if (!Array.isArray(items) || !items.length) {
@@ -362,7 +379,12 @@ export async function createRoomServiceOrder(req, res, next) {
       discountApprover = approval.approver?.u_id ?? null;
     }
 
-    const subtotal = +(lineSubtotal * (1 - discountPct / 100)).toFixed(2);
+    // As at the till (createOrderWithItems): discount first, then the service
+    // charge, and tax on both. or_totalcost carries the service charge, as a
+    // till sale's does.
+    const afterDiscount = +(lineSubtotal * (1 - discountPct / 100)).toFixed(2);
+    const serviceFee = serviceFeeFrom(service_fee, afterDiscount);
+    const subtotal = +(afterDiscount + serviceFee).toFixed(2);
     const taxPct   = num(tax_pct, 0);
     const tax      = +(subtotal * taxPct / 100).toFixed(2);
     const total    = +(subtotal + tax).toFixed(2);
@@ -373,11 +395,11 @@ export async function createRoomServiceOrder(req, res, next) {
     const ord = await client.query(
       `INSERT INTO "ORDER"
          (or_tax, or_totalcost, "or_totalCostWtax", or_status, or_type,
-          u_id, b_id, room_id, folio_id, discount_pct, discount_approved_by, status_changed_at)
-       VALUES ($1,$2,$3,$10,'room_service',$4,$5,$6,$7,$8,$9,$11)
+          u_id, b_id, room_id, folio_id, discount_pct, discount_approved_by, status_changed_at, service_fee)
+       VALUES ($1,$2,$3,$10,'room_service',$4,$5,$6,$7,$8,$9,$11,$12)
        RETURNING *`,
       [tax, subtotal, total, req.user?.u_id || null, b_id, Number(room_id), folio_id,
-       discountPct, discountApprover, done ? "completed" : "pending", done ? new Date() : null]
+       discountPct, discountApprover, done ? "completed" : "pending", done ? new Date() : null, serviceFee]
     );
     const order = ord.rows[0];
 
@@ -417,8 +439,7 @@ export async function createRoomServiceOrder(req, res, next) {
         `INSERT INTO "FOLIO_ITEM"
            (folio_id, source, ref_order_id, description, qty, unit_price, amount, posted_by)
          VALUES ($1,'restaurant',$2,$3,1,$4,$4,$5)`,
-        [folio_id, order.or_id,
-         `Room service — order #${order.or_id}${notes ? ` (${notes})` : ""}`,
+        [folio_id, order.or_id, roomServiceLine(order.or_id, serviceFee, notes),
          total, req.user?.u_id || null]
       );
     }
@@ -477,7 +498,7 @@ export async function chargeOrderToRoom(req, res, next) {
 
     await client.query("BEGIN");
     const found = await client.query(
-      `SELECT or_id, or_status, folio_id, payment_method, voided_by, b_id, discount_pct
+      `SELECT or_id, or_status, folio_id, payment_method, voided_by, b_id, discount_pct, service_fee
          FROM "ORDER" WHERE or_id = $1 FOR UPDATE`,
       [order_id]);
     if (!found.rows.length) { await client.query("ROLLBACK"); res.status(404); return next(new Error("Order not found")); }
@@ -517,7 +538,11 @@ export async function chargeOrderToRoom(req, res, next) {
     // without applying it silently charged the guest full price, discarding
     // an approval that had already happened.
     const discountPct = Math.min(100, Math.max(0, num(found.rows[0].discount_pct, 0)));
-    const subtotal = +(lineSubtotal * (1 - discountPct / 100)).toFixed(2);
+    const afterDiscount = +(lineSubtotal * (1 - discountPct / 100)).toFixed(2);
+    // The service charge the till shows now, else the one saved with the order.
+    const given = req.body && Object.prototype.hasOwnProperty.call(req.body, "service_fee");
+    const serviceFee = serviceFeeFrom(given ? req.body.service_fee : o.service_fee, afterDiscount);
+    const subtotal = +(afterDiscount + serviceFee).toFixed(2);
     const tax = +(subtotal * num(req.body?.tax_pct, 0) / 100).toFixed(2);
     const total = +(subtotal + tax).toFixed(2);
 
@@ -525,17 +550,17 @@ export async function chargeOrderToRoom(req, res, next) {
     const done = !(await hasKitchenScreen(client, o.b_id));
     await client.query(
       `UPDATE "ORDER" SET or_type = 'room_service', room_id = $2, folio_id = $3,
-              or_tax = $4, or_totalcost = $5, "or_totalCostWtax" = $6,
+              or_tax = $4, or_totalcost = $5, "or_totalCostWtax" = $6, service_fee = $8,
               or_status = CASE WHEN $7::boolean THEN 'completed' ELSE or_status END,
               status_changed_at = CASE WHEN $7::boolean THEN NOW() ELSE status_changed_at END
         WHERE or_id = $1`,
-      [order_id, room_id, folio_id, tax, subtotal, total, done]);
+      [order_id, room_id, folio_id, tax, subtotal, total, done, serviceFee]);
     if (total > 0) {
       await client.query(
         `INSERT INTO "FOLIO_ITEM"
            (folio_id, source, ref_order_id, description, qty, unit_price, amount, posted_by)
          VALUES ($1,'restaurant',$2,$3,1,$4,$4,$5)`,
-        [folio_id, order_id, `Room service — order #${order_id}`, total, req.user?.u_id || null]);
+        [folio_id, order_id, roomServiceLine(order_id, serviceFee), total, req.user?.u_id || null]);
     }
     await client.query("COMMIT");
 
