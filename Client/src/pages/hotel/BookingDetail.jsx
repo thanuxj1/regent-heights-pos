@@ -6,7 +6,7 @@ import {
   getBookingById, getBookingFolio, getAvailability, checkInBooking, checkOutBooking,
   postFolioItem, deleteFolioItem, addBookingPayment, cancelBooking, getBookingConfirmation,
   getGuests, getAgents, getGuestById, updateGuest, getBranchById, getStayPolicy, getMealPlans,
-  deleteBookingWithPin, getDiscountApproval, removeBookingPayment,
+  deleteBookingWithPin, getDiscountApproval, removeBookingPayment, extendBookingStay,
 } from "../../services/api";
 import { printGuestRegistration } from "../../utils/printGuestRegistration";
 import { readImageFile } from "../../utils/readImageFile";
@@ -58,6 +58,9 @@ export default function BookingDetail() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [confirmation, setConfirmation] = useState(null);
   const [editing, setEditing] = useState(null); // { guests, agents } once loaded, while the form is open
+  // A guest in house staying longer: a new check-out date, and the extra nights
+  // go on the bill. Edit Booking can't move the dates once the bill is open.
+  const [extending, setExtending] = useState(null); // { date, busy, error }
 
   // Delete a booking made by mistake (Administrators only; the server checks
   // again). A reason always; the PIN only once the owner has set one.
@@ -310,6 +313,21 @@ export default function BookingDetail() {
     } catch (err) { setError(err?.response?.data?.message || "Could not open the booking for editing"); }
   };
 
+  const confirmExtend = async (e) => {
+    e.preventDefault();
+    if (!extending.date) { setExtending({ ...extending, error: "Pick the new check-out date." }); return; }
+    setExtending({ ...extending, busy: true, error: "" });
+    try {
+      await extendBookingStay(id, extending.date);
+      setExtending(null);
+      setError("");
+      load();
+    } catch (err) {
+      setExtending((d) => d && { ...d, busy: false,
+        error: err?.response?.data?.message || err?.response?.data?.error || "Could not extend the stay" });
+    }
+  };
+
   const openConfirmation = async () => {
     setError("");
     try {
@@ -447,6 +465,7 @@ export default function BookingDetail() {
               )}
               {canCheckOut && (
                 <>
+                  <button onClick={() => setExtending({ date: "", busy: false, error: "" })} style={btn("ghost")}>📅 Extend Stay</button>
                   <button onClick={() => setShowCharge(true)} style={btn("ghost")}>+ Post Charge</button>
                   <button onClick={() => doCheckOut(false)} disabled={busy === "check-out"} style={btn("warn")}>
                     {busy === "check-out" ? "Checking out…" : "→ Check Out"}
@@ -503,6 +522,53 @@ export default function BookingDetail() {
               </form>
             </div>
           )}
+
+          {extending && (() => {
+            // The earliest new date: the day after the current check-out, and never
+            // before tomorrow (a guest already past their date stays at least tonight).
+            const addDays = (d, n) => { const x = new Date(`${d}T00:00:00`); x.setDate(x.getDate() + n); return ymd(x); };
+            const outDay = ymd(booking.check_out_date);
+            const tomorrow = addDays(ymd(new Date()), 1);
+            const minDate = addDays(outDay, 1) > tomorrow ? addDays(outDay, 1) : tomorrow;
+            const extra = extending.date
+              ? Math.round((new Date(`${extending.date}T00:00:00`) - new Date(`${outDay}T00:00:00`)) / 86400000) : 0;
+            const perNight = (booking.rooms || []).reduce((s, r) => s + Number(r.rate_per_night || 0), 0);
+            const roomPart = perNight * Math.max(extra, 0);
+            const taxPct = Number(booking.tax_pct || 0);
+            return (
+              <div style={modalWrap}>
+                <form onSubmit={confirmExtend} style={modalBox(440)}>
+                  <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "#1E293B" }}>Extend stay</h3>
+                  <p style={{ margin: "6px 0 14px", fontSize: 13, color: "#64748B", lineHeight: 1.5 }}>
+                    {booking.guest_name || "Guest"} · due out <strong>{dmy(booking.check_out_date)}</strong>
+                    {(booking.rooms || []).some(r => r.room_number) ? ` · Room ${(booking.rooms || []).map(r => r.room_number).filter(Boolean).join(", ")}` : ""}
+                  </p>
+                  <label style={{ ...label, marginBottom: 4 }}>New check-out date</label>
+                  <input type="date" autoFocus min={minDate} value={extending.date}
+                    onChange={(e) => setExtending({ ...extending, date: e.target.value, error: "" })}
+                    style={{ ...input, marginBottom: 12 }} />
+                  {extra > 0 && (
+                    <div style={{ fontSize: 12.5, color: "#1E40AF", background: "#EFF6FF", border: "1px solid #BFDBFE",
+                                  borderRadius: 8, padding: "8px 10px", lineHeight: 1.6 }}>
+                      <strong>{extra} extra night{extra === 1 ? "" : "s"}</strong> go on the bill: room {money(roomPart)}
+                      {taxPct > 0 ? ` + ${taxPct}% tax` : ""}
+                      {Number(booking.meal_charges) > 0 ? ", the meal plan" : ""}
+                      {Number(booking.person_charges) > 0 ? ", extra guests" : ""}
+                      {booking.discount_pct != null && Number(booking.discount_pct) > 0 ? `, less ${Number(booking.discount_pct)}%` : ""}.
+                      The room is kept for the guest until then.
+                    </div>
+                  )}
+                  {extending.error && <div style={{ marginTop: 10, fontSize: 13, fontWeight: 600, color: "#B91C1C" }}>{extending.error}</div>}
+                  <div style={{ display: "flex", gap: 10, marginTop: 18 }}>
+                    <button type="button" onClick={() => setExtending(null)} disabled={extending.busy} style={{ ...btn("ghost"), flex: 1 }}>Cancel</button>
+                    <button type="submit" disabled={extending.busy || extra < 1} style={{ ...btn("success"), flex: 1, opacity: extending.busy || extra < 1 ? 0.6 : 1 }}>
+                      {extending.busy ? "Extending…" : "Extend stay"}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            );
+          })()}
 
           {/* Room assignment (pre check-in) */}
           {canCheckIn && (

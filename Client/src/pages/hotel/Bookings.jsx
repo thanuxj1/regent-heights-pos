@@ -837,7 +837,7 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
         {inHouse && (
           <div style={{ ...errorBox, background: "#EFF6FF", borderColor: "#BFDBFE", color: "#1E40AF" }}>
             This guest has checked in, so the bill is already open. Here you can correct the guest's details, the
-            arrival time and the notes. To add a night or a charge, use the bill on the booking page.
+            arrival time and the notes. If the guest is staying longer, use <strong>Extend Stay</strong> on the booking page; to add a charge, use <strong>+ Post Charge</strong> there.
           </div>
         )}
 

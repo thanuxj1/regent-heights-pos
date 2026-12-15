@@ -11,7 +11,7 @@ import {
 import {
   getGuests, getGuestById, createGuest, updateGuest,
   getAvailability, getBookings, getBookingById, createBooking, updateBooking, cancelBooking, deleteBooking,
-  checkIn, checkOut, getFolio, postFolioItem, deleteFolioItem, addPayment, removePayment,
+  checkIn, checkOut, extendStay, getFolio, postFolioItem, deleteFolioItem, addPayment, removePayment,
   getDashboard, getConfirmation, getStayPolicy, updateStayPolicy,
 } from "../controllers/bookingController.js";
 import {
@@ -93,6 +93,8 @@ router.post("/bookings/:id/delete",
   requireRole([ROLES.BRANCH_ADMIN, ROLES.ADMIN], "Administrator"), deleteBooking);
 router.post("/bookings/:id/check-in",      checkIn);
 router.post("/bookings/:id/check-out",     checkOut);
+// A guest in house staying longer: new date, rooms checked, nights billed.
+router.post("/bookings/:id/extend",        extendStay);
 router.get("/bookings/:id/confirmation",   getConfirmation);
 
 // ─── Folio & payments ────────────────────────────────────────────────────────

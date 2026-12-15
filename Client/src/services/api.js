@@ -1033,6 +1033,11 @@ export const checkOutBooking = async (id, payload = {}) => {
   const res = await api.post(`/hotel/bookings/${id}/check-out`, payload);
   return res.data;
 };
+// A guest in house staying longer: moves the check-out date and bills the extra nights.
+export const extendBookingStay = async (id, check_out_date) => {
+  const res = await api.post(`/hotel/bookings/${id}/extend`, { check_out_date });
+  return res.data;
+};
 export const getBookingConfirmation = async (id) => {
   const res = await api.get(`/hotel/bookings/${id}/confirmation`);
   return res.data;

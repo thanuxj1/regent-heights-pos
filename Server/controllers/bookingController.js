@@ -795,7 +795,7 @@ export async function updateBooking(req, res, next) {
         await client.query("ROLLBACK");
         res.status(409);
         return next(new Error(
-          "This guest has already checked in, so the bill is open. Add a night or a charge from the bill; "
+          "This guest has already checked in, so the bill is open. To keep them longer use Extend Stay, and add a charge with Post Charge; "
           + "here you can change the guest's details, the arrival time and the notes."));
       }
     }
@@ -1365,6 +1365,175 @@ export async function checkIn(req, res, next) {
         ? `Checked in booking ${b.booking_ref} late (stay began ${dateOnly(b.check_in_date)}, not checked in on arrival)`
         : `Checked in booking ${b.booking_ref}` });
     res.json({ success: true, folio_id: folioId, message: "Checked in" });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    next(err);
+  } finally {
+    client.release();
+  }
+}
+
+// ─── EXTEND STAY ─────────────────────────────────────────────────────────────
+
+/**
+ * POST /api/hotel/bookings/:id/extend  body: { check_out_date }
+ *
+ * A guest already in house asks to stay longer. Edit Booking refuses to move a
+ * checked-in booking's dates, because check-in put every night on the bill and
+ * a new date alone would leave the bill short. So the extension is its own
+ * step, done in one go: the rooms are checked free for the extra nights, the
+ * departure date moves, and the extra nights go on the bill at the rates the
+ * guest is already paying (room, extra guests, meal plan, room tax, and the
+ * booking's discount percentage when it has one).
+ *
+ * Extending only: a guest leaving early is a check-out, not this.
+ */
+export async function extendStay(req, res, next) {
+  const client = await pool.connect();
+  try {
+    const id = Number(req.params.id);
+    await assertBookingInScope(req, res, id);
+    const newOut = dateField(req.body?.check_out_date, "New check-out date", { required: true });
+
+    await client.query("BEGIN");
+    const cur = await client.query('SELECT * FROM "BOOKING" WHERE booking_id = $1 FOR UPDATE', [id]);
+    if (!cur.rows.length) {
+      await client.query("ROLLBACK");
+      res.status(404); return next(new Error("Booking not found"));
+    }
+    const b = cur.rows[0];
+    if (b.status !== "checked_in") {
+      await client.query("ROLLBACK");
+      res.status(409);
+      return next(new Error("Only a guest who is checked in can have their stay extended. Before check-in, change the dates with Edit Booking."));
+    }
+    const f = await client.query(`SELECT folio_id FROM "FOLIO" WHERE booking_id = $1 AND status = 'open'`, [id]);
+    if (!f.rows.length) {
+      await client.query("ROLLBACK");
+      res.status(409); return next(new Error("This booking has no open bill to add the nights to."));
+    }
+    const folioId = f.rows[0].folio_id;
+
+    const checkIn = dateOnly(b.check_in_date);
+    const oldOut  = dateOnly(b.check_out_date);
+    const today   = hotelToday();
+    const nice = (d) => new Date(`${d}T00:00:00`).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+    if (newOut <= oldOut) {
+      await client.query("ROLLBACK");
+      res.status(400);
+      return next(new Error(`The new check-out date must be after ${nice(oldOut)}, the date the guest is due out now.`));
+    }
+    if (newOut <= today) {
+      await client.query("ROLLBACK");
+      res.status(400); return next(new Error("The new check-out date must be tomorrow or later."));
+    }
+    const oldNights = num(b.nights) || nightsBetween(checkIn, oldOut);
+    const newNights = nightsBetween(checkIn, newOut);
+    const extra = newNights - oldNights;
+    if (extra < 1) {
+      // Only a day-use stay gets here: it was already billed as one night.
+      await client.query("ROLLBACK");
+      res.status(400); return next(new Error("Choose a later date: this stay already pays for that night."));
+    }
+    if (newNights > MAX_NIGHTS) {
+      await client.query("ROLLBACK");
+      res.status(400); return next(new Error(`A booking cannot run longer than ${MAX_NIGHTS} nights.`));
+    }
+
+    const brs = await client.query(
+      `SELECT br.*, r.room_number, rt.type_name
+         FROM "BOOKING_ROOM" br
+         LEFT JOIN "ROOM" r ON r.room_id = br.room_id
+         JOIN "ROOM_TYPE" rt ON rt.room_type_id = br.room_type_id
+        WHERE br.booking_id = $1 ORDER BY br.booking_room_id`, [id]);
+    const roomIds = brs.rows.map(r => r.room_id).filter(Boolean);
+    const bad = await lockRooms(client, roomIds, b.b_id);
+    if (bad) {
+      await client.query("ROLLBACK");
+      res.status(bad.status); return next(new Error(bad.message));
+    }
+    // Who, if anyone, already has one of these rooms in the extra nights. The
+    // desk needs the name and the date to sort it out (move one of them).
+    const taken = await client.query(
+      `SELECT r.room_number, b2.booking_ref, b2.check_in_date::text AS arrives, g.full_name
+         FROM "BOOKING_ROOM" br
+         JOIN "BOOKING" b2 ON b2.booking_id = br.booking_id
+         JOIN "ROOM" r ON r.room_id = br.room_id
+         LEFT JOIN "GUEST" g ON g.guest_id = b2.guest_id
+        WHERE br.room_id = ANY($1::int[]) AND b2.booking_id <> $4
+          AND b2.status IN ('tentative','confirmed','checked_in')
+          AND b2.check_in_date < $3::date AND ${effectiveCheckout("b2")} > $2::date
+        ORDER BY b2.check_in_date LIMIT 1`,
+      [roomIds, oldOut, newOut, id]);
+    if (taken.rows.length) {
+      const t = taken.rows[0];
+      await client.query("ROLLBACK");
+      res.status(409);
+      return next(new Error(
+        `Room ${t.room_number} is booked for ${t.full_name || "another guest"} (${t.booking_ref}) from ${nice(t.arrives)}. `
+        + `Move that booking to another room first, or extend to an earlier date.`));
+    }
+
+    // The extra nights, priced as the guest is already paying.
+    const round = (v) => Math.round(v * 100) / 100;
+    const post = (source, description, qty, unit, amount) =>
+      client.query(
+        `INSERT INTO "FOLIO_ITEM" (folio_id, source, description, qty, unit_price, amount, posted_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        [folioId, source, description, qty, unit, amount, req.user?.u_id || null]);
+    const until = `stay extended to ${nice(newOut)}`;
+    const nightsWord = `${extra} extra night${extra === 1 ? "" : "s"}`;
+
+    let roomAdd = 0;
+    for (const r of brs.rows) {
+      const amt = round(num(r.rate_per_night) * extra);
+      roomAdd += amt;
+      if (amt > 0) await post("room", `Room ${r.room_number} (${r.type_name}) × ${nightsWord} — ${until}`, extra, num(r.rate_per_night), amt);
+    }
+    roomAdd = round(roomAdd);
+    const guestsAdd = round(num(b.person_charges) / oldNights * extra);
+    if (guestsAdd > 0) await post("guests", `Extra guests × ${nightsWord}`, 1, guestsAdd, guestsAdd);
+    const taxAdd = round(roomAdd * num(b.tax_pct) / 100);
+    if (taxAdd > 0) await post("tax", `Room charges tax (${num(b.tax_pct)}%) on ${nightsWord}`, 1, taxAdd, taxAdd);
+    let mealAdd = 0;
+    for (const r of brs.rows) {
+      const m = round(num(r.meal_charges) / oldNights * extra);
+      if (!(m > 0)) continue;
+      mealAdd += m;
+      await client.query('UPDATE "BOOKING_ROOM" SET meal_charges = meal_charges + $1 WHERE booking_room_id = $2', [m, r.booking_room_id]);
+    }
+    mealAdd = round(mealAdd);
+    // A booking made before plans went room by room carries its plan on the booking only.
+    if (!mealAdd && num(b.meal_charges) > 0) mealAdd = round(num(b.meal_charges) / oldNights * extra);
+    if (mealAdd > 0) {
+      const plan = b.meal_plan_id ? await loadMealPlan(client, b.meal_plan_id, b.b_id, { activeOnly: false }) : null;
+      await post("meal", `${plan ? `${plan.plan_name} (${plan.plan_code})` : "Meal plan"} × ${nightsWord}`, 1, mealAdd, mealAdd);
+    }
+    // A percentage discount follows the bill; a fixed amount was agreed for the
+    // stay as booked and is not repeated.
+    let discountAdd = 0;
+    if (b.discount_pct != null && num(b.discount_pct) > 0) {
+      discountAdd = round((roomAdd + guestsAdd + taxAdd + mealAdd) * num(b.discount_pct) / 100);
+      if (discountAdd > 0) await post("discount", `Discount (${num(b.discount_pct)}%) on ${nightsWord}`, 1, -discountAdd, -discountAdd);
+    }
+    const added = round(roomAdd + guestsAdd + taxAdd + mealAdd - discountAdd);
+
+    const { rows } = await client.query(
+      `UPDATE "BOOKING" SET check_out_date = $2, nights = $3,
+              room_charges = COALESCE(room_charges,0) + $4, person_charges = COALESCE(person_charges,0) + $5,
+              tax_amount = COALESCE(tax_amount,0) + $6, meal_charges = COALESCE(meal_charges,0) + $7,
+              discount = COALESCE(discount,0) + $8, grand_total = COALESCE(grand_total,0) + $9
+        WHERE booking_id = $1 RETURNING *`,
+      [id, newOut, newNights, roomAdd, guestsAdd, taxAdd, mealAdd, discountAdd, added]);
+    await syncBookingCommission(client, id);
+
+    await client.query("COMMIT");
+    announce(b.b_id, { action: "updated", booking_id: id });
+    logActivity(req, { action: "update", entity: "booking", entity_id: id, b_id: b.b_id,
+      summary: `Extended stay ${b.booking_ref} from ${oldOut} to ${newOut} (${nightsWord}), added ${added.toFixed(2)} to the bill`,
+      details: { from: oldOut, to: newOut, extra_nights: extra, room: roomAdd, guests: guestsAdd, tax: taxAdd,
+                 meal: mealAdd, discount: discountAdd, added } });
+    res.json({ ...rows[0], extra_nights: extra, added });
   } catch (err) {
     await client.query("ROLLBACK").catch(() => {});
     next(err);
