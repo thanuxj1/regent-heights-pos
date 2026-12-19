@@ -206,7 +206,9 @@ export function cleanGuest(raw, { requireName = true } = {}) {
 export function assertTotals({ totals, extras, discount, advance }) {
   const beforeDiscount = totals.room_charges + totals.tax_amount + totals.meal_charges
     + (Number(totals.person_charges) || 0) + extras;
-  if (discount > beforeDiscount) {
+  // A hair of slack: adding the parts up can land a fraction of a cent short, and
+  // a rupee discount for the whole bill is allowed.
+  if (discount > beforeDiscount + 0.001) {
     invalid(`Discount of ${fmt(discount)} is more than the bill. The most you can take off is ${fmt(beforeDiscount)}.`);
   }
   if (advance > totals.grand_total) {

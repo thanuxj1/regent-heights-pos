@@ -372,15 +372,12 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
   // Set to the hotel's own rate once that is known — unless the desk has already typed one.
   const taxTouched = useRef(false);
   const [extras, setExtras]     = useState(isEdit ? Number(initial.extra_charges) || 0 : 0);
-  // A percentage of the bill. A booking saved before percentages shows the
-  // percentage its fixed amount came to.
-  const [discountPct, setDiscountPct] = useState(() => {
-    if (!isEdit) return 0;
-    if (initial.discount_pct != null) return Number(initial.discount_pct);
-    const amt = Number(initial.discount) || 0;
-    const before = (Number(initial.grand_total) || 0) + amt;
-    return amt > 0 && before > 0 ? +((amt / before) * 100).toFixed(2) : 0;
-  });
+  // The discount is a percentage of the bill or a fixed amount in rupees. A saved
+  // booking with no percentage has a fixed amount, and opens showing exactly that.
+  const savedAmount = isEdit && initial.discount_pct == null ? Number(initial.discount) || 0 : 0;
+  const [discountType, setDiscountType] = useState(savedAmount > 0 ? "amount" : "pct");
+  const [discountPct, setDiscountPct] = useState(isEdit ? Number(initial.discount_pct) || 0 : 0);
+  const [discountAmount, setDiscountAmount] = useState(savedAmount);
   const [advance, setAdvance]   = useState(isEdit ? Number(initial.paid_total) || 0 : 0);
   const [advanceMethod, setAdvanceMethod] = useState("cash");
   const [source, setSource]     = useState(isEdit ? initial.source : "phone");
@@ -694,12 +691,15 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
     const room = expanded.reduce((s, r) => s + Number(r.rate_per_night || 0) * nights, 0);
     const tax = room * (Number(taxPct) || 0) / 100;
     const beforeDiscount = room + tax + extraGuests.amount + mealAmt + numOr(extras);
-    // The same sum the server makes: the percentage of everything above, to the cent.
-    const discount = Math.round(beforeDiscount * Math.min(100, Math.max(0, numOr(discountPct)))) / 100;
+    // The same sum the server makes: the amount typed, or the percentage of
+    // everything above, to the cent.
+    const discount = discountType === "amount"
+      ? Math.round(Math.max(0, numOr(discountAmount)) * 100) / 100
+      : Math.round(beforeDiscount * Math.min(100, Math.max(0, numOr(discountPct)))) / 100;
     const grand = beforeDiscount - discount;
     return { room, tax, guests: extraGuests.amount, meal: mealAmt, beforeDiscount, discount, grand,
              balance: grand - numOr(advance) };
-  }, [expanded, nights, adults, children, taxPct, extras, discountPct, advance, extraGuests, mealAmt]);
+  }, [expanded, nights, adults, children, taxPct, extras, discountType, discountPct, discountAmount, advance, extraGuests, mealAmt]);
 
   // Does the arrival time make sense for the rooms picked? Advice, never a block:
   // the desk may well have arranged an early check-in, or a room that is already
@@ -729,7 +729,17 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
   // bed is an everyday answer. Say so, and let them book it.
   const overCapacity = capacity > 0 && people > capacity;
 
-  const overDiscount = numOr(discountPct) > 100 || numOr(discountPct) < 0;
+  // What is wrong with the discount, if anything. With no room picked yet there
+  // is no bill to hold a rupee amount against.
+  const discountProblem = discountType === "amount"
+    ? numOr(discountAmount) < 0 ? "Discount cannot be negative."
+      : picked.length && totals.discount > totals.beforeDiscount + 0.001
+        ? `Discount cannot be more than the bill of ${money(totals.beforeDiscount)}.` : ""
+    : numOr(discountPct) > 100 || numOr(discountPct) < 0 ? "Discount must be between 0 and 100%." : "";
+  const overDiscount = Boolean(discountProblem);
+  // Only the kind chosen is sent: the server keeps a percentage or an amount, not both.
+  const discountPayload = discountType === "amount"
+    ? { discount: numOr(discountAmount) } : { discount_pct: numOr(discountPct) };
   // While the discount is out of range the grand total is meaningless (it goes
   // negative), so judging the advance against it would flag even an advance of 0.
   const overAdvance  = !isEdit && !overDiscount && numOr(advance) > totals.grand + 0.001;
@@ -746,7 +756,7 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
       if (checkIn !== dateInput(initial.check_in_date) && checkIn < today()) {
         setError("Check-in can't be moved to a date that has already passed."); return;
       }
-      if (overDiscount) { setError("Discount must be between 0 and 100%."); return; }
+      if (overDiscount) { setError(discountProblem); return; }
     }
 
     setSubmitting(true);
@@ -763,7 +773,7 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
               check_in_date: checkIn, check_out_date: checkOut,
               adults: numOr(adults, 1), children: numOr(children, 0),
               meal_plan_id: mealPlanId ? Number(mealPlanId) : "",
-              tax_pct: numOr(taxPct, 0), extra_charges: numOr(extras), discount_pct: numOr(discountPct),
+              tax_pct: numOr(taxPct, 0), extra_charges: numOr(extras), ...discountPayload,
               source, agent_id: source === "agent" ? agentId : "",
               arrival_time: arrivalTime, special_requests: specialRequests, remarks,
               rooms: roomsPayload(picked),
@@ -792,7 +802,7 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
     if (!newGuestMode && !existingGuest)         { setError("Select a guest."); return; }
     if (numOr(adults, 0) < 1) { setError("At least one adult is required."); return; }
     if (source === "agent" && !agentId) { setError("Choose the agent this booking came through."); return; }
-    if (overDiscount) { setError("Discount must be between 0 and 100%."); return; }
+    if (overDiscount) { setError(discountProblem); return; }
     if (overAdvance)  { setError(`Advance payment cannot be more than the grand total of ${money(totals.grand)}.`); return; }
 
     setSubmitting(true);
@@ -811,7 +821,7 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
         special_requests: specialRequests || undefined,
         remarks: remarks || undefined,
         tax_pct: numOr(taxPct, 0),
-        extra_charges: numOr(extras), discount_pct: numOr(discountPct),
+        extra_charges: numOr(extras), ...discountPayload,
         advance_payment: numOr(advance), advance_method: advanceMethod,
         rooms: roomsPayload(picked),
       });
@@ -1327,14 +1337,31 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
                 <input type="number" min={0} max={MAX_MONEY} step="0.01" required value={extras}
                   onChange={e => setExtras(e.target.value)} style={{ ...input, marginTop: 4 }} />
               </label>
-              <label style={label}>Discount %
-                <input type="number" min={0} max={100} step="0.01" required value={discountPct}
-                  onChange={e => setDiscountPct(e.target.value)}
-                  style={{ ...input, marginTop: 4, ...(overDiscount ? overStyle : null) }} />
+              {/* Not one <label>: a click on its text would press the % button. */}
+              <div style={label}>
+                <label htmlFor="booking-discount">Discount</label>
+                <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                  <div role="group" aria-label="Discount type"
+                    style={{ display: "flex", flexShrink: 0, border: "1px solid #CBD5E1", borderRadius: 8, overflow: "hidden" }}>
+                    {[["pct", "%", "Percentage"], ["amount", "Rs", "Rupees"]].map(([k, txt, name]) => (
+                      <button key={k} type="button" aria-label={name} title={name} aria-pressed={discountType === k}
+                        onClick={() => setDiscountType(k)}
+                        style={{ border: "none", minWidth: 36, padding: "0 8px", fontSize: 13, fontWeight: 700, cursor: "pointer",
+                                 background: discountType === k ? "#1565C0" : "#fff",
+                                 color: discountType === k ? "#fff" : "#64748B" }}>
+                        {txt}
+                      </button>
+                    ))}
+                  </div>
+                  <input id="booking-discount" type="number" min={0} max={discountType === "amount" ? MAX_MONEY : 100}
+                    step="0.01" required value={discountType === "amount" ? discountAmount : discountPct}
+                    onChange={e => (discountType === "amount" ? setDiscountAmount : setDiscountPct)(e.target.value)}
+                    style={{ ...input, flex: 1, minWidth: 0, ...(overDiscount ? overStyle : null) }} />
+                </div>
                 {overDiscount
-                  ? <span style={hint}>Between 0 and 100%</span>
+                  ? <span style={hint}>{discountProblem}</span>
                   : totals.discount > 0 && <span style={{ ...hint, color: "#64748B" }}>{money(totals.discount)} off the bill</span>}
-              </label>
+              </div>
               {!isEdit && (
               <label style={label}>Advance Payment
                 <input type="number" min={0} max={MAX_MONEY} step="0.01" required value={advance}
@@ -1389,7 +1416,7 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
                   money(totals.meal), "#1E293B"]] : []),
 
                 ...(Number(extras) ? [["Extra Charges", money(extras), "#1E293B"]] : []),
-                ...(totals.discount ? [[`Discount (${numOr(discountPct)}%)`, `-${money(totals.discount)}`, "#DC2626"]] : []),
+                ...(totals.discount ? [[discountType === "amount" ? "Discount" : `Discount (${numOr(discountPct)}%)`, `-${money(totals.discount)}`, "#DC2626"]] : []),
               ].map(([k, v, c]) => (
                 <div key={k} style={{ display: "flex", justifyContent: "space-between", padding: "5px 0", fontSize: 13, color: "#64748B" }}>
                   <span>{k}</span><span style={{ color: c, fontWeight: 600 }}>{v}</span>

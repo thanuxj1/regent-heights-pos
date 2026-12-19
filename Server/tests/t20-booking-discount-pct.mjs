@@ -1,5 +1,6 @@
 // t20-booking-discount-pct.mjs — a booking's discount is a percentage of the
-// whole bill before discount. It follows the bill when the booking changes, goes
+// whole bill before discount, or a fixed amount in rupees. A percentage follows
+// the bill when the booking changes and an amount stays as it is; either goes
 // onto the guest's bill at check-in, and the reports count what was billed.
 import { ctx, api, t, eq, ok, status, section, finish } from "./lib.mjs";
 import { hotelDay } from "../utils/hotelTime.js";
@@ -121,6 +122,96 @@ await t("the summary report's hotel revenue rises by the discounted bill", async
 
 await t("once checked in the percentage can't be changed from the booking", async () => {
   status(await api(cashier, "PUT", `/hotel/bookings/${booking.booking_id}`, { discount_pct: 50 }), 409);
+});
+
+section("a discount in rupees");
+let rupee;
+const put = (id, body) => api(cashier, "PUT", `/hotel/bookings/${id}`, body);
+const sums = (b, discount, pct, grand) => {
+  eq(Number(b.discount), discount, "discount");
+  eq(b.discount_pct == null ? null : Number(b.discount_pct), pct, "percentage");
+  eq(Number(b.grand_total), grand, "grand total");
+};
+
+await t("Rs 1,250.50 comes off the whole bill, and the balance follows", async () => {
+  const res = await book({ discount: 1250.5, meal_plan_id: planId, advance_payment: 4000, advance_method: "cash" });
+  status(res, 201);
+  rupee = res.data;
+  sums(rupee, 1250.5, null, 14749.5); // 16000 - 1250.50
+  const c = await api(cashier, "GET", `/hotel/bookings/${rupee.booking_id}/confirmation`);
+  status(c, 200);
+  const text = String(c.data.whatsapp_text);
+  ok(/Discount: -.*1,250\.50/.test(text), "the confirmation shows the amount, with no percentage");
+  ok(/Amount Due at Check-In: .*10,749\.50/.test(text), "amount due is the total less the advance");
+});
+
+await t("more than the bill, or less than nothing, is refused", async () => {
+  status(await book({ discount: 10000.01 }), 400);
+  status(await book({ discount: -1 }), 400);
+  status(await book({ discount: "abc" }), 400);
+  status(await book({ discount_pct: -1 }), 400);
+  status(await put(rupee.booking_id, { discount: 16000.01 }), 400);
+  status(await put(rupee.booking_id, { discount: -5 }), 400);
+});
+
+await t("the whole bill may be taken off, cents and all", async () => {
+  const res = await book({ rooms: [{ room_type_id: roomTypeId, rate_per_night: 1000.65 }], tax_pct: 10, extra_charges: 0.1, discount: 2201.53 });
+  status(res, 201);
+  sums(res.data, 2201.53, null, 0); // 2001.30 + 200.13 + 0.10, which adds up to a hair under
+});
+
+await t("an advance above the discounted total is refused", async () => {
+  status(await book({ discount: 4000, advance_payment: 6000.01 }), 400);
+});
+
+await t("the amount stays when a night is added, and when only the notes change", async () => {
+  const notes = await put(rupee.booking_id, { remarks: "ZZQA note" });
+  status(notes, 200);
+  sums(notes.data, 1250.5, null, 14749.5);
+  const longer = await put(rupee.booking_id, { check_out_date: hotelDay(3) });
+  status(longer, 200);
+  sums(longer.data, 1250.5, null, 22749.5); // 24000 - 1250.50
+});
+
+await t("an edit can't shorten the stay below the discount", async () => {
+  const big = await book({ discount: 9000 });
+  status(big, 201);
+  status(await put(big.data.booking_id, { check_out_date: hotelDay(1) }), 400);
+});
+
+await t("a booking can change from rupees to a percentage and back", async () => {
+  const pct = await put(rupee.booking_id, { discount_pct: 10 });
+  status(pct, 200);
+  sums(pct.data, 2400, 10, 21600);
+  const back = await put(rupee.booking_id, { discount: 1000 });
+  status(back, 200);
+  sums(back.data, 1000, null, 23000);
+  rupee = back.data;
+});
+
+await t("at check-in the rupee discount is one bill line, and the report counts the bill", async () => {
+  const r = await api(owner, "POST", "/hotel/rooms", { b_id: A.b_id, room_type_id: roomTypeId, room_number: `ZZQA-R${sfx}` });
+  status(r, 201);
+  const before = await hotelRevenue();
+  const b = (await api(cashier, "GET", `/hotel/bookings/${rupee.booking_id}`)).data;
+  status(await api(cashier, "POST", `/hotel/bookings/${rupee.booking_id}/check-in`, {
+    room_assignments: [{ booking_room_id: b.rooms[0].booking_room_id, room_id: r.data.room_id }],
+  }), 200);
+  const f = await api(cashier, "GET", `/hotel/bookings/${rupee.booking_id}/folio`);
+  status(f, 200);
+  const lines = f.data.items.filter((i) => i.source === "discount");
+  eq(lines.length, 1);
+  eq(lines[0].description, "Discount");
+  eq(Number(lines[0].amount), -1000);
+  eq(Number(f.data.total_charges), 23000);
+  eq(+(await hotelRevenue() - before).toFixed(2), 23000);
+  status(await put(rupee.booking_id, { discount: 5000 }), 409);
+});
+
+await t("extending the stay does not repeat a rupee discount", async () => {
+  const x = await api(cashier, "POST", `/hotel/bookings/${rupee.booking_id}/extend`, { check_out_date: hotelDay(4) });
+  status(x, 200);
+  sums(x.data, 1000, null, 31000); // one more night: 5000 + 3000 meals
 });
 
 await finish("t20-booking-discount-pct.mjs");
