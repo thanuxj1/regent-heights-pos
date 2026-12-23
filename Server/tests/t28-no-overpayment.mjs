@@ -110,4 +110,17 @@ await t("check-out with a settlement on a fully paid stay is refused, without on
   status(await api(cashier, "POST", `/hotel/bookings/${bk}/check-out`, {}), 200);
 });
 
+section("a balance left after the guest has gone");
+await t("a payment removed after check-out leaves the bill owed, and it can still be settled", async () => {
+  const last = (await payments()).filter((p) => p.kind === "settlement" && Number(p.amount) === 5990).pop();
+  status(await api(owner, "POST", `/hotel/bookings/${bk}/payments/${last.bp_id}/delete`, { reason: "was a card payment" }), 200);
+  eq(await balance(), 5990, "owed again");
+  eq((await pay(6000, "card")).status, 409, "still not more than the bill");
+  status(await pay(5990, "card"), 201);
+  eq(await balance(), 0, "settled");
+  const { data } = await api(cashier, "GET", `/hotel/bookings/${bk}`);
+  eq(data.status, "checked_out", "the stay is still over");
+  eq(Number(data.paid_total), 10000, "paid in full");
+});
+
 await finish("t28-no-overpayment.mjs");

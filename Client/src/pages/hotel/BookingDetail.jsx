@@ -471,6 +471,11 @@ export default function BookingDetail() {
               {["tentative", "confirmed", "checked_in"].includes(booking.status) && (
                 <button onClick={() => setShowPayment(true)} style={btn("ghost")}>+ Payment</button>
               )}
+              {/* Money still owed after the guest has left: a payment removed to correct it,
+                  or one nobody entered. There was no way back to a zero balance. */}
+              {booking.status === "checked_out" && balance > 0.01 && (
+                <button onClick={() => setShowPayment(true)} style={btn("success")}>Settle Balance</button>
+              )}
               {canCheckOut && (
                 <>
                   <button onClick={() => setExtending({ date: extendFrom, busy: false, error: "" })} style={btn("ghost")}>📅 Extend Stay</button>
