@@ -558,13 +558,14 @@ const EditUser = () => {
                                                     Account is active (can sign in)
                                                 </label>
                                             </div>
-                                            <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                                            {/* Passwords are the administrators' alone; the server refuses anyone else. */}
+                                            {editorIsManager && <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
                                                 <p style={{ margin: 0, fontSize: "12px", color: "#888" }}>Leave blank to keep the current password</p>
                                                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "20px" }}>
                                                     <PasswordField label="New Password" value={formData.password} onChange={(e) => updateField("password", e.target.value)} />
                                                     <PasswordField label="Confirm Password" value={formData.confirmPassword} onChange={(e) => updateField("confirmPassword", e.target.value)} />
                                                 </div>
-                                            </div>
+                                            </div>}
                                         </div>
                                     </form>
                                 )}

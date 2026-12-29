@@ -78,6 +78,18 @@ function ensureNotEditingAbove(existingRoleId, res, req) {
   }
 }
 
+// Passwords belong to the administrators. "User Management" lets a cashier add
+// people and correct their details, but whoever sets a password can sign in as
+// that person, so it is not part of what the permission hands out — not even for
+// their own account.
+const MAY_SET_PASSWORDS = [ROLES.BRANCH_ADMIN, ROLES.ADMIN, ROLES.SUPER_ADMIN];
+function ensureMaySetPassword(req, res) {
+  if (!MAY_SET_PASSWORDS.includes(Number(req.user?.role_id))) {
+    res.status(403);
+    throw new Error("Only an administrator can change a password.");
+  }
+}
+
 // A retired role keeps its row so old records still read correctly, but it must
 // never land on a live account again. Enforced here as well as in the picker —
 // the picker is a courtesy, this is the rule.
@@ -335,6 +347,7 @@ export async function updateUser(req, res, next) {
     // No field of this edit may touch an account that already outranks the
     // caller — a delegated capability is not a promotion.
     ensureNotEditingAbove(existingUser.rows[0].role_id, res, req);
+    if (u_pw) ensureMaySetPassword(req, res);
 
     // Determine target role (use provided role_id, fallback to existing role_id)
     const targetRoleId = role_id !== undefined ? Number(role_id) : Number(existingUser.rows[0].role_id);

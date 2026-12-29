@@ -75,13 +75,24 @@ await t("staff with no access to User Management", async () => {
   status(await api(A.waiter.token, "PUT", `/users/${A.waiter.u_id}`, { u_pw: "Waiter-pass-5" }), 403);
 });
 
-await t("a cashier who was given User Management still cannot touch an administrator", async () => {
+await t("a cashier who was given User Management cannot set any password, their own included", async () => {
   const grants = `/users/${A.cashier.u_id}/capabilities`;
+  const put = (id, body) => api(A.cashier.token, "PUT", `/users/${id}`, body);
   status(await api(owner, "PUT", grants, { capabilities: ["user_management"] }), 200);
   status(await api(A.cashier.token, "GET", "/users"), 200, "the grant should be in force");
-  const r = await api(A.cashier.token, "PUT", `/users/${A.owner.u_id}`, { u_pw: "Taken-over-6" });
-  status(r, 403);
+  const waiterBefore = await row(A.waiter.u_id);
+
+  status(await put(A.owner.u_id, { u_pw: "Taken-over-6" }), 403, "administrator");
+  status(await put(A.waiter.u_id, { u_pw: "Taken-over-6" }), 403, "waiter");
+  status(await put(A.waiter.u_id, { u_fname: "Renamed", u_pw: "Taken-over-6" }), 403, "hidden among other changes");
+  status(await put(A.cashier.u_id, { u_pw: "Taken-over-6" }), 403, "their own");
+  eq(await row(A.waiter.u_id), waiterBefore, "the waiter's account");
   status(await login(A.owner.email, "Second-pass-2"), 200);
+  status(await login(A.cashier.email, "Till-pass-4"), 200);
+
+  // What the permission is for still works.
+  status(await put(A.waiter.u_id, { u_connumber: "0771234567" }), 200, "a phone number");
+  eq((await row(A.waiter.u_id)).u_connumber, "0771234567", "phone");
   status(await api(owner, "PUT", grants, { capabilities: [] }), 200);
 });
 

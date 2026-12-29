@@ -138,15 +138,18 @@ const UserManagement = () => {
   const kitchenCount = countRole(ROLE.KITCHEN_STAFF);
 
   // Whose password may be changed here. Administrators are not in the staff list
-  // below, so without this they had nowhere to change their own. The server
-  // refuses anyone who outranks the person asking; leave those names out.
+  // below, so without this they had nowhere to change their own. Only an
+  // administrator may do it: a cashier given User Management does not see the
+  // buttons, and the server refuses them.
+  const canSetPasswords = isAdminRole(me?.role_id);
   const passwordPeople = useMemo(() => {
     const myRole = Number(me?.role_id);
     const mine = (u) => Number(u.u_id) === Number(me?.u_id);
+    if (!isAdminRole(myRole)) return [];
     return users
       .filter((u) => mine(u)
         || !isAdminRole(u.role_id)
-        || (isAdminRole(myRole) && Number(u.role_id) === ROLE.BRANCH_ADMIN)
+        || Number(u.role_id) === ROLE.BRANCH_ADMIN
         || (myRole === ROLE.ADMIN && Number(u.role_id) === ROLE.ADMIN))
       .sort((a, b) => (mine(b) - mine(a)) || (isAdminRole(b.role_id) - isAdminRole(a.role_id)));
   }, [users, me]);
@@ -234,7 +237,7 @@ const UserManagement = () => {
               User Management
             </h1>
             <div style={{ display: "flex", gap: "10px" }}>
-            <button
+            {canSetPasswords && <button
               type="button"
               disabled={!passwordPeople.length}
               onClick={() => setPasswordFor(passwordPeople[0].u_id)}
@@ -254,7 +257,7 @@ const UserManagement = () => {
               }}
             >
               <FaKey size={12} /> Change Password
-            </button>
+            </button>}
             <button
               type="button"
               onClick={() => navigate("/branch-admin/users/add")}
@@ -488,7 +491,7 @@ const UserManagement = () => {
                               >
                                 <FaPen size={11} />
                               </button>
-                              <button
+                              {canSetPasswords && <button
                                 type="button"
                                 onClick={() => setPasswordFor(user.u_id)}
                                 style={{
@@ -507,7 +510,7 @@ const UserManagement = () => {
                                 aria-label={`Change password for ${fullName}`}
                               >
                                 <FaKey size={11} />
-                              </button>
+                              </button>}
                               <button
                                 type="button"
                                 onClick={() => setDeleteTargetUser({ u_id: user.u_id, name: fullName })}
