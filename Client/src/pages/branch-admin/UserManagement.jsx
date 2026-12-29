@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import {
   FaCashRegister,
   FaFilter,
+  FaKey,
   FaPen,
   FaPlus,
   FaSearch,
@@ -13,6 +14,8 @@ import {
 } from "react-icons/fa";
 import Sidebar from "../../components/branch-admin/Sidebar";
 import Header from "../../components/branch-admin/Header";
+import ChangePasswordModal from "../../components/branch-admin/ChangePasswordModal";
+import { useAuth } from "../../context/AuthContext";
 import {
   createUser,
   deleteUserById,
@@ -20,7 +23,7 @@ import {
   getRoles,
   getUsers,
 } from "../../services/api";
-import { ROLE, staffRoles } from "../../constants/roles";
+import { ROLE, isAdminRole, staffRoles } from "../../constants/roles";
 
 const UserManagement = () => {
   const navigate = useNavigate();
@@ -34,6 +37,9 @@ const UserManagement = () => {
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [deleteTargetUser, setDeleteTargetUser] = useState(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const { user: me } = useAuth();
+  // null = closed, otherwise the u_id the form opens on.
+  const [passwordFor, setPasswordFor] = useState(null);
 
   const accessibleRoles = useMemo(() => {
     return staffRoles(roles);
@@ -131,6 +137,20 @@ const UserManagement = () => {
   const waiterCount = countRole(ROLE.WAITER);
   const kitchenCount = countRole(ROLE.KITCHEN_STAFF);
 
+  // Whose password may be changed here. Administrators are not in the staff list
+  // below, so without this they had nowhere to change their own. The server
+  // refuses anyone who outranks the person asking; leave those names out.
+  const passwordPeople = useMemo(() => {
+    const myRole = Number(me?.role_id);
+    const mine = (u) => Number(u.u_id) === Number(me?.u_id);
+    return users
+      .filter((u) => mine(u)
+        || !isAdminRole(u.role_id)
+        || (isAdminRole(myRole) && Number(u.role_id) === ROLE.BRANCH_ADMIN)
+        || (myRole === ROLE.ADMIN && Number(u.role_id) === ROLE.ADMIN))
+      .sort((a, b) => (mine(b) - mine(a)) || (isAdminRole(b.role_id) - isAdminRole(a.role_id)));
+  }, [users, me]);
+
   const handleNewUserChange = (e) => {
     const { name, value } = e.target;
     setNewUser((prev) => ({ ...prev, [name]: value }));
@@ -213,6 +233,28 @@ const UserManagement = () => {
             <h1 style={{ fontSize: "30px", margin: 0, fontWeight: 700, color: "#2f3d72", letterSpacing: "0.3px", lineHeight: 1 }}>
               User Management
             </h1>
+            <div style={{ display: "flex", gap: "10px" }}>
+            <button
+              type="button"
+              disabled={!passwordPeople.length}
+              onClick={() => setPasswordFor(passwordPeople[0].u_id)}
+              style={{
+                border: "1px solid #0b61b5",
+                background: "#fff",
+                color: "#0b61b5",
+                height: "36px",
+                padding: "0 16px",
+                borderRadius: "8px",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "8px",
+                cursor: passwordPeople.length ? "pointer" : "default",
+                opacity: passwordPeople.length ? 1 : 0.5,
+                fontWeight: 600,
+              }}
+            >
+              <FaKey size={12} /> Change Password
+            </button>
             <button
               type="button"
               onClick={() => navigate("/branch-admin/users/add")}
@@ -233,6 +275,7 @@ const UserManagement = () => {
             >
               <FaPlus size={12} /> Add New User
             </button>
+            </div>
           </div>
 
           <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(160px, 1fr))", gap: "12px" }}>
@@ -365,10 +408,10 @@ const UserManagement = () => {
                   <thead>
                     <tr>
                       <Th width="18%">Role</Th>
-                      <Th width="38%">Name</Th>
+                      <Th width="34%">Name</Th>
                       <Th width="18%">Branch</Th>
                       <Th width="16%">Status</Th>
-                      <Th width="10%" align="center">Action</Th>
+                      <Th width="14%" align="center">Action</Th>
                     </tr>
                   </thead>
 
@@ -447,6 +490,26 @@ const UserManagement = () => {
                               </button>
                               <button
                                 type="button"
+                                onClick={() => setPasswordFor(user.u_id)}
+                                style={{
+                                  width: "30px",
+                                  height: "30px",
+                                  border: "1px solid #d6deee",
+                                  background: "#f5f8fd",
+                                  borderRadius: "8px",
+                                  color: "#607094",
+                                  cursor: "pointer",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                }}
+                                title="Change password"
+                                aria-label={`Change password for ${fullName}`}
+                              >
+                                <FaKey size={11} />
+                              </button>
+                              <button
+                                type="button"
                                 onClick={() => setDeleteTargetUser({ u_id: user.u_id, name: fullName })}
                                 style={{
                                   width: "30px",
@@ -492,6 +555,16 @@ const UserManagement = () => {
           onChange={handleNewUserChange}
           onClose={() => setIsAddModalOpen(false)}
           onSubmit={handleCreateUser}
+        />
+      )}
+
+      {passwordFor != null && (
+        <ChangePasswordModal
+          people={passwordPeople}
+          roleMap={roleMap}
+          meId={me?.u_id}
+          startWith={passwordFor}
+          onClose={() => setPasswordFor(null)}
         />
       )}
 
