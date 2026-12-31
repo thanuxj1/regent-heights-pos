@@ -753,9 +753,6 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
       if (nights > 365)    { setError("A booking cannot run longer than 365 nights."); return; }
       if (numOr(adults, 0) < 1) { setError("At least one adult is required."); return; }
       if (source === "agent" && !agentId) { setError("Choose the agent this booking came through."); return; }
-      if (checkIn !== dateInput(initial.check_in_date) && checkIn < today()) {
-        setError("Check-in can't be moved to a date that has already passed."); return;
-      }
       if (overDiscount) { setError(discountProblem); return; }
     }
 
@@ -859,7 +856,7 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
           <Section title="Stay Dates & Guests">
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr auto auto", gap: 12, alignItems: "end" }}>
               <label style={label}>Check-In
-                <input type="date" value={checkIn} min={isEdit ? undefined : today()} disabled={inHouse}
+                <input type="date" value={checkIn} disabled={inHouse}
                   onChange={e => { setCheckIn(e.target.value); if (e.target.value > checkOut) setCheckOut(ymd(addDays(new Date(e.target.value), 1))); }}
                   style={{ ...input, marginTop: 4 }} />
               </label>
@@ -874,6 +871,14 @@ export function BookingFormModal({ branchId, guests, agents, initial = null, onC
                 {searching ? "Checking…" : "Refresh"}
               </button>
             </div>
+
+            {!isEdit && checkIn && checkIn < today() && (
+              <div style={{ marginTop: 10, padding: "9px 12px", borderRadius: 8, fontSize: 12.5, lineHeight: 1.5,
+                            background: "#FFFBEB", border: "1px solid #FDE68A", color: "#92400E" }}>
+                Check-in is in the past. Use this only for a stay that could not be entered at the time.
+                Any payment entered now is counted in today's takings.
+              </div>
+            )}
 
             {/* Party size belongs here, not below the room list: it is what makes a
                 room suitable, so the cashier has to set it before choosing one. */}

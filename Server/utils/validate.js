@@ -99,12 +99,12 @@ export function dateField(v, field, { required = false } = {}) {
  * worst a day generous — it will not reject a date the front desk sees as today.
  * The extra day of grace is for last night's walk-in, entered this morning.
  */
-export function assertNotInThePast(dateStr, field, { graceDays = 1 } = {}) {
+export function assertNotInThePast(dateStr, field, { graceDays = 1, message } = {}) {
   const floor = new Date();
   floor.setUTCHours(0, 0, 0, 0);
   floor.setUTCDate(floor.getUTCDate() - graceDays);
   if (new Date(dateStr + "T00:00:00Z") < floor) {
-    invalid(`${field} cannot be in the past.`);
+    invalid(message || `${field} cannot be in the past.`);
   }
 }
 

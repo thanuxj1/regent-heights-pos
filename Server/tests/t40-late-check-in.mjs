@@ -3,7 +3,8 @@
 // not be checked in at all, so the guest could not be checked out either.
 //  • a stay ending today that began earlier asks to be confirmed (late_check_in);
 //  • confirmed, it checks in and bills the full stay;
-//  • a stay that ended before today is still refused, even when confirmed.
+//  • a stay that ended before today asks for the same confirmation (entering
+//    missed stays is covered in t45).
 import { ctx, api, pool, t, eq, ok, status, section, finish } from "./lib.mjs";
 import { hotelDay } from "../utils/hotelTime.js";
 
@@ -31,7 +32,7 @@ await t("a room type with two rooms", async () => {
   room1 = r1.data.room_id; room2 = r2.data.room_id;
 });
 
-// Bookings can't be taken for past dates, so take one for tonight and move it back.
+// Take one for tonight and move it back.
 const bookPast = async (inDate, outDate, name) => {
   const res = await api(cashier, "POST", "/hotel/bookings", {
     b_id: A.b_id, check_in_date: today, check_out_date: tomorrow, tax_pct: 0,
@@ -87,12 +88,13 @@ await t("the activity log records it as a late check-in", async () => {
   ok(rows.some((r) => /late/.test(r.summary)), `summary: ${rows.map((r) => r.summary).join(" | ")}`);
 });
 
-section("a stay already over is still refused");
-await t("a stay that ended yesterday cannot be checked in, even confirmed", async () => {
+section("a stay already over");
+await t("a stay that ended yesterday is not checked in without confirming", async () => {
   const over = await bookPast(twoAgo, yesterday, "Over");
-  const res = await checkInto(over, room2, { late_check_in: true });
+  const res = await checkInto(over, room2);
   status(res, 409);
-  ok(!res.data.late_check_in, "no late check-in offered for a finished stay");
+  eq(res.data.late_check_in, true, "late_check_in flag");
+  ok(/already over/.test(res.data.message), "message explains the stay is over");
 });
 
 await t("a normal stay starting today still checks in without confirming", async () => {

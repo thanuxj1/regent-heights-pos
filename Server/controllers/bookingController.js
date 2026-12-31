@@ -2,7 +2,7 @@ import pool from "../config/database.js";
 import { emitSocketEvent, getBranchSocketRoom } from "../utils/socket.js";
 import { logActivity } from "../utils/activityLog.js";
 import { effectiveCheckout, occupancyEnd } from "../utils/occupancy.js";
-import { hotelToday } from "../utils/hotelTime.js";
+import { hotelToday, HOTEL_TZ } from "../utils/hotelTime.js";
 import { branchClause, writeBranchId, assertInScope, assertBookingInScope } from "../utils/scope.js";
 import {
   moneyField, countField, pctField, textField, timeField, dateField, oneOf,
@@ -40,6 +40,17 @@ function nightsBetween(inDate, outDate) {
 }
 
 function num(v, d = 0) { const n = Number(v); return Number.isFinite(n) ? n : d; }
+
+/** How far back a missed booking may be entered. */
+const BACKDATE_DAYS = 366;
+
+/**
+ * Was this stay already over when it was checked in? Then it was entered after
+ * the event (the system was down), and the guest left on time as far as anyone
+ * knows: no late check-out fee, and the room today is somebody else's business.
+ */
+const enteredAfterStay = (b) =>
+  Boolean(b.checked_in_at) && hotelToday(new Date(b.checked_in_at)) > dateOnly(b.check_out_date);
 
 async function nextBookingRef(client) {
   const { rows } = await client.query("SELECT nextval('booking_ref_seq') AS n");
@@ -510,7 +521,12 @@ export async function createBooking(req, res, next) {
     }
     const checkIn  = dateField(check_in_date,  "Check-in date",  { required: true });
     const checkOut = dateField(check_out_date, "Check-out date", { required: true });
-    assertNotInThePast(checkIn, "Check-in date");
+    // Past dates are allowed: when the system or the PC is down, the desk writes
+    // stays on paper and enters them afterwards. A year back is the limit, so a
+    // mistyped year is still caught.
+    assertNotInThePast(checkIn, "Check-in date", {
+      graceDays: BACKDATE_DAYS, message: "Check-in date is more than a year ago. Please check the year.",
+    });
     const nights = nightsBetween(checkIn, checkOut);
     if (nights < 1)          { res.status(400); return next(new Error("Check-out must be after check-in.")); }
     if (nights > MAX_NIGHTS) { res.status(400); return next(new Error(`A booking cannot run longer than ${MAX_NIGHTS} nights.`)); }
@@ -1152,6 +1168,7 @@ export async function checkIn(req, res, next) {
       res.status(404); return next(new Error("Booking not found"));
     }
     const b = bk.rows[0];
+    let stayOver = false;   // the whole stay is in the past: entered after the event
     if (!["confirmed", "tentative"].includes(b.status)) {
       await client.query("ROLLBACK");
       res.status(409); return next(new Error(`Cannot check in a booking with status "${b.status}"`));
@@ -1192,12 +1209,18 @@ export async function checkIn(req, res, next) {
             + `the full stay is billed. If they have arrived for a different stay, change the dates with Edit Booking instead.`,
         });
       }
-      if (leave < today) {
+      // A stay already over is one the desk could not enter at the time (the
+      // system was down). Same rule: allowed, but only once confirmed.
+      stayOver = leave < today;
+      if (stayOver && req.body?.late_check_in !== true) {
         await client.query("ROLLBACK");
-        res.status(409);
-        return next(new Error(
-          `This stay was booked to end on ${nice(leave)}. Change the dates with Edit Booking if the guest has `
-          + `arrived for a different stay, then check them in.`));
+        return res.status(409).json({
+          late_check_in: true,
+          message:
+            `This stay is already over (${nice(arrive)} to ${nice(leave)}). `
+            + `If the guest did stay and it is being entered now, confirm to open the bill; then take the payment and check them out. `
+            + `If they have arrived for a different stay, change the dates with Edit Booking instead.`,
+        });
       }
     }
 
@@ -1281,8 +1304,38 @@ export async function checkIn(req, res, next) {
       mealSupplement = Math.round(mealSupplement * 100) / 100;
     }
 
+    // A stay already over does not need the room now; it needs it to have been
+    // free on those nights. This also catches the same stay entered twice.
+    if (stayOver) {
+      const had = await client.query(
+        `SELECT r.room_number, b2.booking_ref, g.full_name
+           FROM "BOOKING_ROOM" br
+           JOIN "BOOKING" b2 ON b2.booking_id = br.booking_id
+           JOIN "ROOM" r ON r.room_id = br.room_id
+           LEFT JOIN "GUEST" g ON g.guest_id = b2.guest_id
+          WHERE br.room_id = ANY($1::int[]) AND b2.booking_id <> $2
+            AND b2.status IN ('checked_in','checked_out')
+            AND b2.check_in_date < $4::date
+            AND (CASE WHEN b2.status = 'checked_out'
+                      THEN LEAST(GREATEST(b2.check_out_date, b2.check_in_date + 1),
+                                 (b2.checked_out_at AT TIME ZONE $5)::date)
+                      ELSE ${effectiveCheckout("b2")} END) > $3::date
+          LIMIT 1`,
+        [brs.rows.map(r => r.room_id), id, dateOnly(b.check_in_date),
+         occupancyEnd(dateOnly(b.check_in_date), dateOnly(b.check_out_date)), HOTEL_TZ]
+      );
+      if (had.rows.length) {
+        const h = had.rows[0];
+        await client.query("ROLLBACK");
+        res.status(409);
+        return next(new Error(
+          `Room ${h.room_number} had another guest on those nights: ${h.full_name || "guest"} (${h.booking_ref}). `
+          + `Choose the room this guest really stayed in, or check this booking was not entered twice.`));
+      }
+    }
+
     // Guard against a room being double-occupied right now
-    const clash = await client.query(
+    const clash = stayOver ? { rows: [] } : await client.query(
       `SELECT r.room_number FROM "BOOKING_ROOM" br
        JOIN "BOOKING" b2 ON b2.booking_id = br.booking_id
        JOIN "ROOM" r ON r.room_id = br.room_id
@@ -1302,9 +1355,12 @@ export async function checkIn(req, res, next) {
     const folioId = folio.rows[0].folio_id;
     const post = (source, description, qty, unit, amount) =>
       client.query(
-        `INSERT INTO "FOLIO_ITEM" (folio_id, source, description, qty, unit_price, amount, posted_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [folioId, source, description, qty, unit, amount, req.user?.u_id || null]
+        // A stay entered after it ended belongs to the day it began in the
+        // reports, not to the day someone got round to typing it in.
+        `INSERT INTO "FOLIO_ITEM" (folio_id, source, description, qty, unit_price, amount, posted_by, item_date)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,COALESCE($8::date, CURRENT_DATE))`,
+        [folioId, source, description, qty, unit, amount, req.user?.u_id || null,
+         stayOver ? dateOnly(b.check_in_date) : null]
       );
 
     for (const r of brs.rows) {
@@ -1353,10 +1409,12 @@ export async function checkIn(req, res, next) {
        WHERE booking_id=$1`,
       [id, req.user?.u_id || null, requestedMealPlanId, mealSupplement]
     );
-    await client.query(
-      `UPDATE "ROOM" SET hk_status='dirty' WHERE room_id = ANY($1::int[])`,
-      [brs.rows.map(r => r.room_id)]
-    );
+    if (!stayOver) {
+      await client.query(
+        `UPDATE "ROOM" SET hk_status='dirty' WHERE room_id = ANY($1::int[])`,
+        [brs.rows.map(r => r.room_id)]
+      );
+    }
 
     await client.query("COMMIT");
     announce(b.b_id, { action: "checked_in", booking_id: id });
@@ -1573,10 +1631,10 @@ export async function getFolio(req, res, next) {
     // charged — the desk needs to be able to say the number out loud, and to
     // waive it, before check-out makes it real.
     const bk = await pool.query(
-      'SELECT b_id, check_out_date, status FROM "BOOKING" WHERE booking_id=$1', [id]
+      'SELECT b_id, check_out_date, status, checked_in_at FROM "BOOKING" WHERE booking_id=$1', [id]
     );
     let late = null;
-    if (bk.rows.length && bk.rows[0].status === "checked_in") {
+    if (bk.rows.length && bk.rows[0].status === "checked_in" && !enteredAfterStay(bk.rows[0])) {
       const policy = await loadPolicy(pool, bk.rows[0].b_id);
       const alreadyCharged = items.rows.some(i => i.source === "late_checkout");
       late = {
@@ -1914,7 +1972,7 @@ export async function checkOut(req, res, next) {
     // settles one number. The desk can waive it — a delayed flight is not the
     // guest's fault, and that call belongs to the front desk, not to us.
     let lateCharge = null;
-    if (!req.body?.waive_late_fee) {
+    if (!req.body?.waive_late_fee && !enteredAfterStay(bk.rows[0])) {
       const policy = await loadPolicy(client, bk.rows[0].b_id);
       const fee = lateCheckoutFee({
         checkOutDate: bk.rows[0].check_out_date,
@@ -1990,11 +2048,13 @@ export async function checkOut(req, res, next) {
        WHERE booking_id=$1`,
       [id, req.user?.u_id || null, num(charges.rows[0].t), num(paid.rows[0].t)]
     );
-    await client.query(
-      `UPDATE "ROOM" SET hk_status='dirty'
-       WHERE room_id IN (SELECT room_id FROM "BOOKING_ROOM" WHERE booking_id=$1 AND room_id IS NOT NULL)`,
-      [id]
-    );
+    if (!enteredAfterStay(bk.rows[0])) {
+      await client.query(
+        `UPDATE "ROOM" SET hk_status='dirty'
+         WHERE room_id IN (SELECT room_id FROM "BOOKING_ROOM" WHERE booking_id=$1 AND room_id IS NOT NULL)`,
+        [id]
+      );
+    }
 
     // Settle the commission against the room revenue as finally billed.
     await syncBookingCommission(client, id);
