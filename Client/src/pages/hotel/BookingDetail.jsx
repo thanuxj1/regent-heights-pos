@@ -46,6 +46,7 @@ export default function BookingDetail() {
   const [error, setError] = useState("");
 
   const [assignments, setAssignments] = useState({});
+  const [freeing, setFreeing] = useState(null);
   // Optional. A plan may already be on the booking; the desk can still pick or
   // change one here, since the guest may only decide when they arrive.
   const [mealPlans, setMealPlans] = useState([]);
@@ -103,6 +104,31 @@ export default function BookingDetail() {
     } catch (err) {
       setRemovingItem((d) => d && { ...d, busy: false, pin: "",
         error: err?.response?.data?.message || err?.response?.data?.error || "Could not remove the charge" });
+    }
+  };
+  // The guest is not paying (the owner's friend, say): what is owed is given
+  // free, with a reason, and the guest is checked out in the same step.
+  const openFree = async () => {
+    setFreeing({ reason: "", pin: "", pinNeeded: true, busy: false, error: "" });
+    if (!isAdministrator) return; // front desk always needs a manager's PIN
+    let pinNeeded = true;
+    try { pinNeeded = Boolean((await getDiscountApproval())?.pin_needed); } catch { /* ask for it */ }
+    setFreeing((d) => d && { ...d, pinNeeded });
+  };
+  const confirmFree = async (e) => {
+    e.preventDefault();
+    const reason = freeing.reason.trim();
+    if (reason.length < 3) { setFreeing({ ...freeing, error: "Write who it is for, or why it is free." }); return; }
+    if (freeing.pinNeeded && !/^\d{4,8}$/.test(freeing.pin)) { setFreeing({ ...freeing, error: "Enter the PIN (4 to 8 digits)." }); return; }
+    setFreeing({ ...freeing, busy: true, error: "" });
+    try {
+      await checkOutBooking(id, { comp_reason: reason, pin: freeing.pin });
+      setFreeing(null);
+      setError("");
+      load();
+    } catch (err) {
+      setFreeing((d) => d && { ...d, busy: false, pin: "",
+        error: err?.response?.data?.message || err?.response?.data?.error || "Could not check the guest out" });
     }
   };
   const confirmRemovePayment = async (e) => {
@@ -483,6 +509,9 @@ export default function BookingDetail() {
                   <button onClick={() => doCheckOut(false)} disabled={busy === "check-out"} style={btn("warn")}>
                     {busy === "check-out" ? "Checking out…" : "→ Check Out"}
                   </button>
+                  {balance > 0.01 && (
+                    <button onClick={openFree} disabled={busy === "check-out"} style={btn("ghost")}>🎁 Check Out Free</button>
+                  )}
                 </>
               )}
               {["confirmed", "tentative"].includes(booking.status) && (
@@ -925,6 +954,39 @@ export default function BookingDetail() {
       )}
       {showCharge   && <ChargeModal  onClose={() => setShowCharge(false)}  onSave={async (p) => { await postFolioItem(id, p); setShowCharge(false); setError(""); load(); }} />}
       {showPayment  && <PaymentModal balance={balance} onClose={() => setShowPayment(false)} onSave={async (p) => { await addBookingPayment(id, p); setShowPayment(false); setError(""); load(); }} />}
+      {freeing && (
+        <div style={modalWrap}>
+          <form onSubmit={confirmFree} style={modalBox(420)}>
+            <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "#1E293B" }}>Check out free of charge?</h3>
+            <p style={{ margin: "6px 0 12px", fontSize: 13, color: "#64748B", lineHeight: 1.5 }}>
+              {booking.guest_name || "Guest"} · <strong>{money(balance)}</strong> will be given free
+              {Number(folio?.total_paid) > 0 ? ` · the ${money(folio.total_paid)} already paid stays` : ""}
+            </p>
+            <div style={{ fontSize: 12, color: "#92400E", background: "#FFFBEB", border: "1px solid #FDE68A", borderRadius: 8, padding: "8px 10px", marginBottom: 14, lineHeight: 1.5 }}>
+              For a guest who is not paying, such as a friend of the owner. It is not counted as sales or as cash in the drawer.
+              The reason is printed on the bill; your name and who approved it go in the Activity Log.
+            </div>
+            <label style={{ ...label, marginBottom: 4 }}>Reason</label>
+            <input autoFocus value={freeing.reason} maxLength={200} placeholder="e.g. owner's friend" autoComplete="off"
+              onChange={(e) => setFreeing({ ...freeing, reason: e.target.value })} style={{ ...input, marginBottom: 12 }} />
+            {freeing.pinNeeded && (
+              <>
+                <label style={{ ...label, marginBottom: 4 }}>{isAdministrator ? "PIN" : "Manager's approval PIN"}</label>
+                <input type="password" inputMode="numeric" autoComplete="new-password" value={freeing.pin}
+                  onChange={(e) => setFreeing({ ...freeing, pin: e.target.value.replace(/\D/g, "").slice(0, 8) })}
+                  style={{ ...input, letterSpacing: 4 }} />
+              </>
+            )}
+            {freeing.error && <div style={{ marginTop: 10, fontSize: 13, fontWeight: 600, color: "#B91C1C" }}>{freeing.error}</div>}
+            <div style={{ display: "flex", gap: 10, marginTop: 18 }}>
+              <button type="button" onClick={() => setFreeing(null)} disabled={freeing.busy} style={{ ...btn("ghost"), flex: 1 }}>Go back</button>
+              <button type="submit" disabled={freeing.busy} style={{ ...btn("warn"), flex: 1, opacity: freeing.busy ? 0.6 : 1 }}>
+                {freeing.busy ? "Checking out…" : "Check out free"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
       {removingItem && (
         <div style={modalWrap}>
           <form onSubmit={confirmRemoveItem} style={modalBox(420)}>

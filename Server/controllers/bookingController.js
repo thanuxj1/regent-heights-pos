@@ -1928,7 +1928,37 @@ export async function removePayment(req, res, next) {
 
 // ─── CHECK-OUT ───────────────────────────────────────────────────────────────
 
-/** POST /api/hotel/bookings/:id/check-out  body: { settle_amount?, method?, force? } */
+/**
+ * Give away what is still owed on a bill (the owner's friend, say). It comes off
+ * as its own line, so the bill still shows what the stay was worth and why it
+ * was free. Each charge is cancelled on its own day and under its own heading,
+ * so the reports never count money nobody paid. Whatever the guest did pay stays.
+ */
+async function giveFree(client, { folioId, owed, reason, u_id }) {
+  const { rows } = await client.query(
+    `SELECT item_date::text AS day,
+            CASE source WHEN 'meal' THEN 'meal' WHEN 'restaurant' THEN 'restaurant' WHEN 'bar' THEN 'restaurant'
+                        WHEN 'transport' THEN 'transport' WHEN 'laundry' THEN 'laundry' ELSE 'discount' END AS source,
+            SUM(amount) AS total
+       FROM "FOLIO_ITEM" WHERE folio_id = $1
+      GROUP BY 1, 2 HAVING SUM(amount) > 0 ORDER BY 1 DESC, 2`, [folioId]);
+  let left = Math.round(owed * 100);
+  for (const r of rows) {
+    const off = Math.min(left, Math.round(num(r.total) * 100));
+    if (off <= 0) break;
+    left -= off;
+    await client.query(
+      `INSERT INTO "FOLIO_ITEM" (folio_id, source, description, qty, unit_price, amount, item_date, posted_by)
+       VALUES ($1,$2,$3,1,$4,$4,$5::date,$6)`,
+      [folioId, r.source, `Complimentary, free of charge — ${reason}`, -off / 100, r.day, u_id]);
+  }
+}
+
+/**
+ * POST /api/hotel/bookings/:id/check-out
+ * body: { settle_amount?, method?, force?, waive_late_fee?, comp_reason?, pin? }
+ * comp_reason: the guest is not paying; what is owed is given free, for this reason.
+ */
 export async function checkOut(req, res, next) {
   const client = await pool.connect();
   try {
@@ -1953,6 +1983,23 @@ export async function checkOut(req, res, next) {
     }
     const folioId = f.rows[0].folio_id;
 
+    // Free of charge needs a reason and the same approval as taking a charge off
+    // the bill: otherwise cash could be pocketed and the stay called free.
+    const free = req.body?.comp_reason !== undefined;
+    const compReason = String(req.body?.comp_reason ?? "").trim();
+    let compApprover = null, givenFree = 0;
+    if (free) {
+      const refuse = async (code, message) => {
+        await client.query("ROLLBACK");
+        res.status(code); return next(new Error(message));
+      };
+      if (compReason.length < 3) return refuse(400, "Say why this stay is free — who is it for?");
+      if (compReason.length > 200) return refuse(400, "That reason is too long (200 characters).");
+      const ok = await approveMoneyBack(req, bk.rows[0].b_id, "check a guest out without paying");
+      if (!ok.ok) return refuse(ok.status, ok.message);
+      compApprover = ok.approver;
+    }
+
     // Pull any unbilled restaurant orders charged to this room onto the folio
     await client.query(
       `INSERT INTO "FOLIO_ITEM" (folio_id, source, ref_order_id, description, qty, unit_price, amount, item_date, posted_by)
@@ -1972,7 +2019,7 @@ export async function checkOut(req, res, next) {
     // settles one number. The desk can waive it — a delayed flight is not the
     // guest's fault, and that call belongs to the front desk, not to us.
     let lateCharge = null;
-    if (!req.body?.waive_late_fee && !enteredAfterStay(bk.rows[0])) {
+    if (!free && !req.body?.waive_late_fee && !enteredAfterStay(bk.rows[0])) {
       const policy = await loadPolicy(client, bk.rows[0].b_id);
       const fee = lateCheckoutFee({
         checkOutDate: bk.rows[0].check_out_date,
@@ -2023,6 +2070,16 @@ export async function checkOut(req, res, next) {
       );
     }
 
+    if (free) {
+      const { owed } = await billAndPaid(client, id);
+      if (owed <= 0.01) {
+        await client.query("ROLLBACK");
+        res.status(409); return next(new Error("Nothing is owed on this bill, so there is nothing to give free. Use Check Out."));
+      }
+      await giveFree(client, { folioId, owed, reason: compReason, u_id: req.user?.u_id || null });
+      givenFree = owed;
+    }
+
     const charges = await client.query(
       'SELECT COALESCE(SUM(amount),0) AS t FROM "FOLIO_ITEM" WHERE folio_id=$1', [folioId]
     );
@@ -2064,15 +2121,19 @@ export async function checkOut(req, res, next) {
     logActivity(req, { action: "check_out", entity: "booking", entity_id: id, b_id: bk.rows[0].b_id,
       summary: `Checked out booking ${bk.rows[0].booking_ref} — billed ${num(charges.rows[0].t).toFixed(2)}`
              + (lateCharge ? `, incl. late check-out ${lateCharge.amount.toFixed(2)}` : "")
-             + (req.body?.waive_late_fee ? ", late fee waived" : ""),
+             + (req.body?.waive_late_fee ? ", late fee waived" : "")
+             + (free ? `. LKR ${givenFree.toFixed(2)} given FREE OF CHARGE: ${compReason}. `
+                       + (compApprover ? `Approved by ${compApprover.name || "manager"}` : "No PIN set at the property") : ""),
       details: { total_charges: num(charges.rows[0].t), total_paid: num(paid.rows[0].t),
-                 late_checkout: lateCharge } });
+                 late_checkout: lateCharge,
+                 complimentary: free ? { amount: givenFree, reason: compReason, approved_by: compApprover?.u_id ?? null } : null } });
     res.json({
       success: true,
       total_charges: num(charges.rows[0].t),
       total_paid: num(paid.rows[0].t),
       balance,
       late_checkout: lateCharge,
+      given_free: givenFree,
       message: "Checked out",
     });
   } catch (err) {
